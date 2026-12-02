@@ -16,7 +16,8 @@ virtual tree, gives :func:`msutils.native_logical_id` for a native MSv2.
 
 This page is the normative specification. An independent implementation
 that follows it reproduces the golden vectors below; ``tests/test_logical.py``
-freezes them so that any drift fails the build.
+freezes them so that any drift fails the build. A failing vector means the ID
+changed, and that takes a new algorithm version, never an updated vector.
 
 Scope and meaning
 -----------------
