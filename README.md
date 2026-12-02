@@ -54,10 +54,12 @@ Requires Python ≥ 3.11. The base install is just `numpy` + `python-casacore`
 pip install msutils                    # msinfo, columns, subset, flags, flagstats, diagnostics
 pip install "msutils[plots]"           # + PNG summary plots (matplotlib)
 pip install "msutils[average]"         # + time/channel averaging (codex-africanus)
+pip install "msutils[gains]"           # + read QuartiCal gain stores (xarray, zarr)
 pip install "msutils[msv4]"            # + read MSv4 processing sets (xarray, zarr)
 pip install "msutils[xarray-ms]"       # + read an MSv2 through the MSv4 schema
 pip install "msutils[reconstruction]"  # + experimental arcae reconstruction probes
 pip install "msutils[convert]"         # + write MSv2 -> MSv4 (xradio)
+pip install "msutils[exact-native]"    # + exact-native MSv4/Zarr -> MSv2 restoration (arcae, xarray, zarr)
 pip install "msutils[all]"             # everything
 ```
 

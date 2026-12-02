@@ -25,17 +25,24 @@ interesting ones have hundreds of scans. Pushing work into casacore's C++
 layer is the difference between seconds and minutes — the 2.x `summary()` ran
 one table scan per field and another per scan, and replacing it with a single
 `GROUPBY` made it flat in the number of scans. If you are adding metadata,
-extend the existing aggregate rather than adding a pass.
+extend the existing aggregate rather than adding a pass. For the same reason,
+bulk column reads and writes go one `DATA_DESC_ID` at a time, in row chunks
+(`getcol`/`putcol` with a start row and count), never a whole column at once.
 
 **The base install stays small.** `numpy` + `python-casacore` + `click` covers
 `msinfo`, every column operation, `subset`, flag versions, `flagstats` and the
 diagnostics. Anything heavier is an extra, imported inside the function that
 needs it, and `tests/test_import.py` enforces that in a subprocess.
 
-See **[`AGENTS.md`](https://github.com/shinobi-dosho/msutils/blob/main/AGENTS.md)**
-for the full set of conventions — read it
-before changing the readers, the `MSInfo` model, or anything that touches
-casacore tables.
+The other design rules are written down where they apply. Each module's
+docstring states the rules for changing it — `_tables.py` for opening and
+querying tables, `info/_model.py` for the `MSInfo` contract, `info/_msv2.py`
+for the single aggregate pass, `logical.py`, and `msutils.gains` for
+gainutils — and the
+[concepts pages](https://github.com/shinobi-dosho/msutils/tree/main/docs/concepts)
+give the reasoning behind the readers, the engines, the cost levels and the
+logical-identity hash. Read them before changing the readers, the `MSInfo`
+model, or anything that touches casacore tables.
 
 ## Ways to contribute
 
@@ -147,9 +154,18 @@ is expensive to reconstruct later. Where a change fixes something subtle, say
 what the old behaviour was and how it failed. See `git log` for the house
 style.
 
-Provenance for an assistant-assisted commit goes in a commit trailer and never
-in the PR description — see
-[*Attribution: commit trailers yes, PR trailers no*](https://github.com/shinobi-dosho/msutils/blob/main/AGENTS.md#attribution-commit-trailers-yes-pr-trailers-no).
+If a coding assistant helped with a commit, end its message with a plain-text
+trailer naming the assistant and model, last in the message, after any
+`Co-authored-by:` for real people:
+
+```text
+Assisted-by: <LLM> <MODEL>
+```
+
+Use no email address or assistant `Co-authored-by:` trailer. Pull request
+descriptions carry no assistant trailer, badge or generated-by notice; they
+describe the change and its validation. The reasoning is in the
+[organisation conventions](https://github.com/shinobi-dosho/.github/blob/main/AGENTS.md#attribution-commit-trailers-yes-pr-trailers-no).
 
 ## Versioning and releases
 
