@@ -31,6 +31,16 @@ description of an MS:
 The same call reads MSv2 tables and MSv4 processing sets, returning the same
 :class:`~msutils.MSInfo` either way — see :doc:`concepts/formats`.
 
+A second console script, ``gainutils``, does the same kind of everyday work on
+the *other* thing a pipeline produces — calibration gain tables, CASA or
+QuartiCal: bootstrap a flux scale, normalise, smooth. See
+:doc:`concepts/gains`.
+
+.. code-block:: console
+
+    $ gainutils fluxscale secondary.G0 --reference primary.G0 \
+          --transfer-field J0825-5010 --reference-field J0408-6545 -o secondary.G0.fs
+
 .. toctree::
    :maxdepth: 2
    :caption: Getting started
@@ -43,6 +53,7 @@ The same call reads MSv2 tables and MSv4 processing sets, returning the same
    :caption: Concepts
 
    concepts/formats
+   concepts/gains
    concepts/performance
    concepts/reconstruction
    concepts/logical_identity

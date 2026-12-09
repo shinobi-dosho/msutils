@@ -85,6 +85,78 @@ See :doc:`../concepts/reconstruction` and :doc:`../concepts/logical_identity`.
 .. automodule:: msutils.logical
    :members: logical_id, LogicalIdRefusal, LOGICAL_HASH, BLOCK_ELEMENTS
 
+Calibration gains
+-----------------
+
+``msutils.gains`` is imported on its own (``import msutils.gains as gains``) and
+is not re-exported on the package root. See :doc:`../concepts/gains` for the
+model and the design of each operation; the ``gainutils`` console script
+mirrors these functions.
+
+.. automodule:: msutils.gains
+
+Reading and writing
+~~~~~~~~~~~~~~~~~~~
+
+.. autofunction:: msutils.gains._io.read_gains
+
+.. autofunction:: msutils.gains._io.write_gains
+
+.. autofunction:: msutils.gains._io.detect_format
+
+.. autofunction:: msutils.gains._quartical.quartical_terms
+
+The model
+~~~~~~~~~
+
+.. autoclass:: msutils.gains._model.GainTable
+   :members: fields, spws, resolve_field, select, map
+
+.. autoclass:: msutils.gains._model.GainBlock
+   :members: shape, key, parameterised, masked, masked_params, with_gains,
+             with_params
+
+.. autodata:: msutils.gains._model.AXES
+
+.. autodata:: msutils.gains._stats.STATISTICS
+
+Flux-density bootstrap
+~~~~~~~~~~~~~~~~~~~~~~
+
+.. autofunction:: msutils.gains.fluxscale.fluxscale
+
+.. autoclass:: msutils.gains.fluxscale.FluxscaleResult
+   :members: flux_jy, to_dict, render, save
+
+.. autoclass:: msutils.gains.fluxscale.FluxDensity
+   :members: render
+
+Normalisation
+~~~~~~~~~~~~~
+
+.. autofunction:: msutils.gains.normalise.normalise
+
+.. autoclass:: msutils.gains.normalise.NormaliseResult
+   :members: to_dict, render, save
+
+.. autoclass:: msutils.gains.normalise.NormalisedBlock
+
+.. autodata:: msutils.gains.normalise.AXIS_CHOICES
+
+.. autodata:: msutils.gains.normalise.SCOPES
+
+Smoothing
+~~~~~~~~~
+
+.. autofunction:: msutils.gains.smooth.smooth
+
+.. autoclass:: msutils.gains.smooth.SmoothResult
+   :members: to_dict, render, save
+
+.. autoclass:: msutils.gains.smooth.SmoothedBlock
+
+.. autodata:: msutils.gains.smooth.KERNELS
+
 Deprecated
 ----------
 
