@@ -114,3 +114,30 @@ Diagnostics
    :func:`~msutils.taql` evaluates whatever you give it. TaQL can write and
    delete like SQL can — do not build a query by concatenating untrusted
    input. See ``SECURITY.md``.
+
+Calibration gains
+-----------------
+
+:mod:`msutils.gains` works on CASA caltables and QuartiCal gain stores alike.
+Every operation writes to a new path and returns a report:
+
+.. code-block:: python
+
+    import msutils.gains as gains
+
+    result = gains.fluxscale(
+        "secondary.G0", "primary.G0",
+        transfer_field="J0825-5010", reference_field="J0408-6545",
+        output="secondary.G0.fluxscaled", json_out="flux.json",
+    )
+    result.flux_jy                                      # Jy, single SPW
+
+    gains.normalise("bandpass.B0", axis="freq", output="bandpass.B0.norm")
+    gains.smooth("phase.G1", time_window="120s", output="phase.G1.smooth")
+
+.. code-block:: console
+
+    $ gainutils smooth phase.G1 --time-window 120s -o phase.G1.smooth --json smooth.json
+
+See :doc:`concepts/gains` for what each operation assumes, and which choices
+(``statistic``, ``scope``) change the answer.

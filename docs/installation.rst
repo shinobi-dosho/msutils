@@ -11,7 +11,8 @@ to build.
 
 That base install covers :func:`~msutils.msinfo`, every column operation,
 :func:`~msutils.subset`, flag versions, :func:`~msutils.flagstats` and the
-diagnostics — everything that runs on casacore and TaQL.
+diagnostics — everything that runs on casacore and TaQL — plus the
+``gainutils`` operations on CASA calibration tables.
 
 Optional extras
 ---------------
@@ -34,8 +35,8 @@ needs it:
      - :func:`~msutils.average`
    * - ``gains``
      - xarray, zarr (as ``msv4``)
-     - reading QuartiCal gain stores in ``msutils.gains``; CASA caltables
-       need only the base install
+     - reading and writing QuartiCal gain stores in :mod:`msutils.gains`;
+       CASA caltables need only the base install
    * - ``msv4``
      - xarray, zarr (3.1 or newer)
      - reading MSv4 processing sets; :func:`~msutils.logical_id`
