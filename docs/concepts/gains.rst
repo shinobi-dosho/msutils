@@ -22,7 +22,7 @@ Sets.
 One model, many formats
 -----------------------
 
-Two formats are read and written:
+CASA and QuartiCal formats support both reading and writing:
 
 * a **CASA caltable** — row-major, one row per (time, antenna), each row a
   ``(channel, correlation)`` array, with ``FIELD_ID`` and
@@ -31,7 +31,14 @@ Two formats are read and written:
   dataset per (field, data description) per solution chunk. Needs the
   ``gains`` extra (xarray + zarr).
 
-Both fold into one format-neutral model, a
+**DP3 H5Parm** supports reading scalar and diagonal ``amplitude000`` and
+``phase000`` soltabs with the ``gains`` extra (h5py). Amplitude and phase are
+matched by coordinates and combined into complex gains. A sample is flagged
+when either component has an invalid value or a non-positive or non-finite
+weight. Direction labels are available as ``GainBlock.direction_name``.
+Field and SPW IDs are unset because DP3 stores time and frequency coordinates.
+
+All three fold into one format-neutral model, a
 :class:`~msutils.gains._model.GainTable` of
 :class:`~msutils.gains._model.GainBlock` s, and every operation is written
 against that model alone:
@@ -74,11 +81,11 @@ Fields are addressed by id or name.
 
     gains.quartical_terms("gains.qc")               # ('K', 'G', 'B')
     gains.read_gains("gains.qc", term="G")          # a store holding several needs one
+    gains.read_gains("instrument.h5", term="sol000")  # select a DP3 solset by name
 
-Detection is by what is on disk — a ``table.dat`` or a ``.zgroup`` — not by
-extension. :func:`~msutils.gains._io.write_gains` writes a table back in the
-format it came from; writing one in a different format is a conversion, and
-it refuses.
+Detection uses casacore, Zarr or H5Parm metadata on disk.
+:func:`~msutils.gains._io.write_gains` writes supported tables back in their
+source format. H5Parm support is read-only.
 
 Rules every operation keeps
 ---------------------------
