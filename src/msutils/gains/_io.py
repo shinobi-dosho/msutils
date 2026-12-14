@@ -12,6 +12,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from ._casa import is_casa_table, read_casa, write_casa
+from ._h5parm import is_h5parm, read_h5parm
 from ._model import GainTable
 from ._quartical import is_quartical_store, read_quartical, write_quartical
 
@@ -22,6 +23,7 @@ __all__ = ["detect_format", "read_gains", "write_gains"]
 _READERS = {
     "casa": (is_casa_table, read_casa),
     "quartical": (is_quartical_store, read_quartical),
+    "h5parm": (is_h5parm, read_h5parm),
 }
 
 
@@ -30,7 +32,7 @@ def detect_format(path: str | Path) -> str:
 
     Raises:
         FileNotFoundError: If nothing is there.
-        ValueError: If it is neither a casacore table nor a zarr store.
+        ValueError: If it is an unrecognised gain format.
     """
     path = Path(path)
     if not path.exists():
@@ -39,7 +41,7 @@ def detect_format(path: str | Path) -> str:
         if detector(path):
             return name
     raise ValueError(
-        f"{path} is neither a CASA calibration table (no table.dat) nor a QuartiCal store (no .zgroup)"
+        f"{path} is neither a CASA calibration table nor a QuartiCal store nor a DP3 H5Parm"
     )
 
 
@@ -50,9 +52,9 @@ def read_gains(
 
     Args:
         path: Table or store to read.
-        format: Force ``"casa"`` or ``"quartical"`` instead of detecting.
-        term: Which term to read; QuartiCal stores only, where it is
-            required if the store holds more than one.
+        format: Force ``"casa"``, ``"quartical"`` or ``"h5parm"`` instead of detecting.
+        term: Term in a QuartiCal store or solset in a DP3 H5Parm.
+            Required when there is more than one choice.
 
     Returns:
         A :class:`~msutils.gains.GainTable`.
@@ -60,13 +62,14 @@ def read_gains(
     format = format or detect_format(path)
     if format not in _READERS:
         raise ValueError(f"unknown gain format {format!r} (known: {sorted(_READERS)})")
-    if format == "quartical":
-        return read_quartical(path, term=term)
-    if term is not None:
+    _, reader = _READERS[format]
+    if format == "casa":
+        if term is None:
+            return reader(path)
         raise ValueError(
             "`term` selects a term within a QuartiCal store; a CASA caltable holds one term"
         )
-    return read_casa(path)
+    return reader(path, term=term)
 
 
 def write_gains(gains: GainTable, dest: str | Path, *, template: str | Path | None = None) -> str:
@@ -88,6 +91,8 @@ def write_gains(gains: GainTable, dest: str | Path, *, template: str | Path | No
         return write_casa(gains, dest, template=template)
     if gains.format == "quartical":
         return write_quartical(gains, dest, template=template)
+    if gains.format == "h5parm":
+        raise ValueError("DP3 H5Parm support is read-only.")
     raise ValueError(
         f"cannot write {gains.format!r} gains (known formats: {sorted(_READERS)}). Writing a table in a "
         "format it did not come from is a conversion, which needs its own command rather than falling "

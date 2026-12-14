@@ -4,8 +4,8 @@ A companion to the MS operations in the rest of msutils, for the *other*
 thing a calibration pipeline produces. The design is deliberately narrow:
 
 * one format-neutral model (:class:`GainTable` of :class:`GainBlock` s,
-  dense over ``(time, freq, antenna, correlation)``) that a CASA caltable
-  and a QuartiCal gain store both fold into;
+  dense over ``(time, freq, antenna, correlation)``) that a CASA caltable,
+  a QuartiCal gain store and a DP3 H5Parm fold into;
 * readers and writers behind :func:`read_gains` / :func:`write_gains`, so an
   operation never touches a format;
 * operations as functions of a `GainTable`, so a new one is arithmetic and

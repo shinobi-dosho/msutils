@@ -47,13 +47,11 @@ plots = [
 average = [
     "codex-africanus>=0.4",
 ]
-# msutils.gains: reading QuartiCal gain stores. Exactly what `msv4` needs
-# (plain xarray + zarr) and named separately because the reason differs -- a
-# gain store is not a processing set, and a caller wanting one should not have
-# to know the other exists. CASA caltables need nothing beyond the base
-# install, so a bootstrap between two of them works without this extra.
+# msutils.gains: read QuartiCal Zarr stores and DP3 H5Parm files.
+# CASA caltables need nothing beyond the base install.
 gains = [
     "msutils[msv4]",
+    "h5py>=3.11",
 ]
 # Reading MSv4 processing sets. Plain xarray+zarr is enough -- xradio is
 # only needed to *write* one (the `convert` extra below). The zarr floor is the

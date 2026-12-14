@@ -2,17 +2,18 @@
 
 A calibration solution is the same object whichever solver wrote it: a
 complex gain per (time, frequency, antenna, correlation), with flags, for
-one field/spectral-window/direction. The two formats we read disagree only
-about how that is laid out on disk --
+one field/spectral-window/direction. The formats lay it out differently on disk:
 
 * a **CASA caltable** is row-major: one row per (time, antenna), each row
   holding a ``(channel, correlation)`` array, with ``FIELD_ID`` and
   ``SPECTRAL_WINDOW_ID`` as columns;
 * a **QuartiCal store** is already n-dimensional: ``gains`` with axes
   ``(gain_time, gain_freq, antenna, direction, correlation)``, one dataset
-  per (field, data-description), with the field and ddid as attributes.
+  per (field, data-description), with the field and ddid as attributes;
+* a **DP3 H5Parm** has axis-labelled amplitude and phase arrays, with
+  directions named by the model and no MS field or spectral-window IDs.
 
--- so this module defines the shape they both fold into, and every
+This module defines the shape they all fold into, and every
 operation (``fluxscale`` now; ``smooth``, ``normalise`` and whatever else
 later) is written against it alone. Adding a format is a reader plus a
 writer; adding an operation is a function `GainTable -> GainTable`. Neither
@@ -72,7 +73,9 @@ class GainBlock:
             correlation axis position.
         field_id: Field this block belongs to, or None if the format does
             not say.
-        spw_id: Spectral window (CASA) / data description (QuartiCal).
+        spw_id: Spectral window (CASA) / data description (QuartiCal), or
+            None when the format has no MS IDs (H5Parm).
+        direction_name: Sky-model direction label, where present in the source.
         direction: Direction index; 0 for every direction-independent
             solution, which is all a CASA caltable can hold.
         rows: For a CASA-sourced block, the source row number of each
@@ -118,6 +121,7 @@ class GainBlock:
     param_names: tuple[str, ...] = ()
     param_freqs: np.ndarray | None = None
     chunks: tuple[tuple[str, int], ...] | None = None
+    direction_name: str | None = None
 
     def __post_init__(self) -> None:
         self.gains = np.asarray(self.gains)
@@ -208,7 +212,7 @@ class GainTable:
         param_type: ``"complex"`` or ``"float"`` -- whether the source
             stored complex gains or real parameters. A CASA ``K`` table is
             ``float``.
-        format: ``"casa"`` or ``"quartical"``.
+        format: ``"casa"``, ``"quartical"``, or ``"h5parm"``.
         path: Where it was read from.
         antenna_names: Antenna names indexed by antenna **id**, as the
             source recorded them (empty when it records none).
