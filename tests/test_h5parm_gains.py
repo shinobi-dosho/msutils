@@ -61,6 +61,44 @@ def test_dp3_reconstructs_complex_gains_by_axis_labels_and_unions_flags(tmp_path
         write_gains(table, tmp_path / "out.h5")
 
 
+@pytest.mark.parametrize("title", ["amplitude", "phase"])
+@pytest.mark.parametrize(
+    ("component", "invalid"),
+    [
+        ("values", np.nan),
+        ("values", np.inf),
+        ("values", -np.inf),
+        ("weights", -1.0),
+        ("weights", np.nan),
+        ("weights", np.inf),
+        ("weights", -np.inf),
+    ],
+)
+def test_dp3_flags_invalid_samples_and_preserves_valid_neighbors(
+    tmp_path, title, component, invalid
+):
+    h5py = pytest.importorskip("h5py")
+    path = tmp_path / "invalid.h5"
+    coords = {"time": [5e9, 5e9 + 60, 5e9 + 120], "freq": [1.4e9], "ant": [b"A"]}
+    shape = (3, 1, 1)
+    samples = {
+        "amplitude": {
+            "values": np.array([2.0, 3.0, 4.0]).reshape(shape),
+            "weights": np.ones(shape),
+        },
+        "phase": {"values": np.full(shape, 0.25), "weights": np.ones(shape)},
+    }
+    samples[title][component][1, 0, 0] = invalid
+    with h5py.File(path, "w") as file:
+        solset = _solset(file)
+        for name, data in samples.items():
+            _soltab(solset, name, coords, **data)
+
+    block = read_gains(path).blocks[0]
+    np.testing.assert_array_equal(block.flags[:, 0, 0, 0], [False, True, False])
+    np.testing.assert_allclose(block.masked().compressed(), np.array([2.0, 4.0]) * np.exp(0.25j))
+
+
 def test_dp3_scalar_phase_and_explicit_solset_selection(tmp_path):
     h5py = pytest.importorskip("h5py")
     path = tmp_path / "scalar.h5"
