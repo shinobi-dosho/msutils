@@ -1,5 +1,22 @@
 # Changelog
 
+## 3.2.0
+
+### Added
+
+- Read DP3 H5Parm calibration solutions through `msutils.gains.read_gains()`
+  with the `gains` extra. Scalar and diagonal `amplitude000` and `phase000`
+  soltabs are matched by coordinates and combined into complex gain blocks.
+  The reader preserves direction labels and flags invalid values and weights.
+  H5Parm support is read-only. ([#80](https://github.com/shinobi-dosho/msutils/pull/80))
+- Document the gain-table API, supported formats, and `gainutils` operations
+  in the user and API guides. ([#77](https://github.com/shinobi-dosho/msutils/pull/77))
+
+### Changed
+
+- Refresh locked dependencies for the optional extras and docs, including
+  security updates. ([#78](https://github.com/shinobi-dosho/msutils/pull/78))
+
 ## 3.1.0
 
 ### Changed
