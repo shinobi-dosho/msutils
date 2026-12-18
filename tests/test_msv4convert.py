@@ -15,6 +15,7 @@ from msfactory import make_ms
 from msv4factory import T0, edit, make_partition, write_set
 
 from msutils import _msv4convert
+from msutils._msv4plan import build_plan
 from msutils._tables import open_table
 from msutils.convert import to_msv2
 
@@ -288,6 +289,13 @@ def _unknown_interval(part):
     return part
 
 
+def _own_field_frame(part):
+    """Same numbers, different frame."""
+    direction = part["field_and_source_corrected_xds"].ds.FIELD_PHASE_CENTER_DIRECTION
+    direction.attrs["frame"] = "icrs"
+    return part
+
+
 def _attrs(part, **attrs):
     part.attrs.update(attrs)
     return part
@@ -296,6 +304,10 @@ def _attrs(part, **attrs):
 REFUSED = {
     "unknown data group": (lambda: make_partition(groups=("base", "other")), "data groups"),
     "separate flags": (lambda: _own_flags(make_partition(groups=("base", "corrected"))), "its own"),
+    "separate field frame": (
+        lambda: _own_field_frame(make_partition(groups=("base", "corrected"))),
+        "its own field",
+    ),
     "double precision": (
         lambda: edit(p := make_partition(), VISIBILITY=p.ds.VISIBILITY.astype(np.complex128)),
         "losslessly",
@@ -406,11 +418,42 @@ def test_a_table_that_appears_meanwhile_is_not_replaced(tmp_path, monkeypatch, u
     assert os.listdir(destination) == ["theirs"]
 
 
-def test_failed_plain_rename_restores_the_old_table(tmp_path, monkeypatch):
+@both_renames
+@pytest.mark.parametrize("theirs", [[], ["theirs"]], ids=["empty", "filled"])
+def test_a_table_that_appears_at_the_last_moment_is_not_replaced(
+    tmp_path, monkeypatch, unsupported_rename, theirs
+):
+    """Even between the last existence check and the rename."""
+    stage, destination = tmp_path / "stage" / "candidate.ms", tmp_path / "out.ms"
+    stage.mkdir(parents=True)
+    renameat2 = _msv4convert._renameat2
+
+    def another_process_writes_first(*args):
+        destination.mkdir()
+        for name in theirs:
+            (destination / name).write_text("x")
+        return renameat2(*args)
+
+    monkeypatch.setattr(_msv4convert, "_renameat2", another_process_writes_first)
+    with pytest.raises(FileExistsError):
+        _msv4convert._publish(stage, destination, overwrite=False)
+    assert os.listdir(destination) == theirs
+    assert stage.exists()
+
+
+@pytest.fixture
+def replaced(tmp_path, monkeypatch):
+    """``(stage, destination)`` where publishing over an old table fails."""
     stage, destination = tmp_path / "stage" / "candidate.ms", tmp_path / "out.ms"
     stage.mkdir(parents=True)
     destination.mkdir()
     (destination / "old").write_text("x")
+    monkeypatch.setattr(_msv4convert, "_renameat2", lambda *args: False)
+    return stage, destination
+
+
+def test_failed_plain_rename_restores_the_old_table(tmp_path, monkeypatch, replaced):
+    stage, destination = replaced
     rename = os.rename
 
     def fail_to_publish(source, target):
@@ -418,11 +461,39 @@ def test_failed_plain_rename_restores_the_old_table(tmp_path, monkeypatch):
             raise OSError(errno.EIO, "broken")
         rename(source, target)
 
-    monkeypatch.setattr(_msv4convert, "_renameat2", lambda *args: False)
     monkeypatch.setattr(os, "rename", fail_to_publish)
     with pytest.raises(OSError, match="broken"):
         _msv4convert._publish(stage, destination, overwrite=True)
     assert os.listdir(destination) == ["old"]
+    assert sorted(os.listdir(tmp_path)) == ["out.ms", "stage"]
+
+
+def test_old_table_is_kept_when_it_cannot_be_put_back(tmp_path, monkeypatch, replaced):
+    """Another process takes the path while the old table is moved aside."""
+    stage, destination = replaced
+    rename = os.rename
+
+    def another_process_takes_the_path(source, target):
+        rename(source, target)
+        if source == destination:
+            destination.mkdir()
+            (destination / "theirs").write_text("x")
+
+    monkeypatch.setattr(os, "rename", another_process_takes_the_path)
+    with pytest.raises(RuntimeError, match="the original is at") as failure:
+        _msv4convert._publish(stage, destination, overwrite=True)
+    assert os.listdir(destination) == ["theirs"]
+    kept = str(failure.value).rsplit(" ", 1)[-1]
+    assert os.listdir(kept) == ["old"]
+
+
+def test_default_chunks_allow_for_every_visibility_column(monkeypatch):
+    part = make_partition(groups=("base", "corrected", "model"), ntime=12)
+    plan = build_plan([part], ["p0"]).partitions[0]
+    # 3 baselines x 4 channels x 4 correlations x 8 bytes x 3 columns.
+    monkeypatch.setattr(_msv4convert, "_MAX_CHUNK_BYTES", 2 * 3 * 4 * 4 * 8 * 3)
+    rows = [len(chunk["TIME"]) for chunk in _msv4convert._chunks(plan, True, None)]
+    assert rows == [2 * 3] * 6
 
 
 def test_rows_that_do_not_read_back_are_not_published(tmp_path, monkeypatch):

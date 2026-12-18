@@ -143,6 +143,13 @@ class _Rows:
         return {name: [row[name] for row in self.values] for name in names}
 
 
+def _identical(first, second) -> bool:
+    """Equal values and equal units and frames, which ``equals`` ignores."""
+    return first.equals(second) and all(
+        first[name].variable.identical(second[name].variable) for name in first.data_vars
+    )
+
+
 def _key(value: Any) -> Any:
     """A hashable stand-in for a cell. Bytes, so that NaN equals itself."""
     array = np.asarray(value)
@@ -424,7 +431,7 @@ class _View:
                         "between all visibility columns"
                     )
             reference = group.get("field_and_source")
-            if reference is not None and not self._field_xds(reference).equals(self.field_xds):
+            if reference is not None and not _identical(self._field_xds(reference), self.field_xds):
                 self._fail(f"data group {name!r} has its own field and source metadata")
 
     def _optional(self, group: Mapping, role: str, default: str) -> str | None:

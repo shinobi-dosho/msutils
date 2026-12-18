@@ -15,6 +15,7 @@ including one being overwritten, as it was.
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import errno
 import logging
@@ -250,7 +251,9 @@ def _chunks(
     if not nbase:
         return
     if rowchunk is None:
-        per_time = nbase * nchan * ncorr * np.dtype(np.complex64).itemsize
+        # Every visibility column of a chunk is held at once.
+        cells = nbase * nchan * ncorr * len(part.visibilities)
+        per_time = cells * np.dtype(np.complex64).itemsize
         rowchunk = min(_MAX_TIMES, max(1, _MAX_CHUNK_BYTES // per_time))
 
     for start in range(0, len(part.time), rowchunk):
@@ -356,22 +359,55 @@ def _publish(stage: Path, destination: Path, overwrite: bool) -> None:
 
     With ``overwrite`` the old and new tables are exchanged in one step and
     the old one is then deleted with the staging directory. Some filesystems
-    (NFS among them) support neither kind of rename; there the old table is
-    moved aside first and put back if the rename fails.
+    (NFS among them) cannot exchange; there the old table is moved aside
+    first. Either way a table that another process creates at
+    ``destination`` in the meantime is never replaced, and the old table is
+    deleted only after the new one is in place.
     """
-    _refuse_existing(destination, overwrite)
-    if os.path.lexists(destination):
-        if _renameat2(stage, destination, _RENAME_EXCHANGE):
-            return
-        aside = stage.with_name("replaced")
+    if not (overwrite and os.path.lexists(destination)):
+        _rename_new(stage, destination)
+        return
+    if _renameat2(stage, destination, _RENAME_EXCHANGE):
+        return
+    # Not inside the staging directory, which is deleted whatever happens.
+    aside_root = Path(
+        tempfile.mkdtemp(prefix=f".{destination.name}.replaced.", dir=destination.parent)
+    )
+    aside = aside_root / destination.name
+    try:
         os.rename(destination, aside)
-        try:
-            os.rename(stage, destination)
-        except BaseException:
-            os.rename(aside, destination)
-            raise
-    elif not _renameat2(stage, destination, _RENAME_NOREPLACE):
-        os.rename(stage, destination)
+        _rename_new(stage, destination)
+    except BaseException as exc:
+        if os.path.lexists(aside):
+            try:
+                _rename_new(aside, destination)
+            except OSError:
+                raise RuntimeError(
+                    f"could not replace {destination} or put it back; the original is at {aside}"
+                ) from exc
+        aside_root.rmdir()
+        raise
+    shutil.rmtree(aside_root, ignore_errors=True)
+
+
+def _rename_new(source: Path, destination: Path) -> None:
+    """Rename a directory to a path that must not exist, without a race."""
+    if _renameat2(source, destination, _RENAME_NOREPLACE):
+        return
+    # mkdir claims the path atomically, and rename may replace only an empty
+    # directory, so nothing another process puts here can be lost.
+    try:
+        os.mkdir(destination)
+    except FileExistsError:
+        raise FileExistsError(
+            f"{destination} already exists; pass overwrite=True to replace it"
+        ) from None
+    try:
+        os.rename(source, destination)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.rmdir(destination)
+        raise
 
 
 def _renameat2(source: Path, destination: Path, flag: int) -> bool:
