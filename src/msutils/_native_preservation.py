@@ -1695,6 +1695,12 @@ def _verify_table_schema(
         raise NativePreservationRefusal("verify-manager", "storage manager differs", table=table_id)
 
 
+#: The only arcae release the exact writer accepts; keep it equal to the
+#: ``exact-native`` pin. Moving it means re-running the capability probes and
+#: the restoration tests against the new release, not just editing this line.
+_TESTED_ARCAE = "0.5.9"
+
+
 class ArcaeWriter:
     """Build schema/metadata with casacore and write bounded values with arcae."""
 
@@ -1705,9 +1711,9 @@ class ArcaeWriter:
             installed = version("arcae")
         except ImportError as exc:  # pragma: no cover
             raise ImportError("exact-native MSv2 writing needs msutils[exact-native]") from exc
-        if installed != "0.5.4":
+        if installed != _TESTED_ARCAE:
             raise NativePreservationRefusal(
-                "arcae-version", f"tested version 0.5.4, got {installed}"
+                "arcae-version", f"tested version {_TESTED_ARCAE}, got {installed}"
             )
 
     def write(self, plan: ReconstructionPlan, destination: Path) -> None:
@@ -1771,7 +1777,7 @@ class ArcaeWriter:
                             index = (rows,) + (None,) * (values.ndim - 1)
                             target.putcol(col["name"], values, index=index)
             if empty:
-                # arcae 0.5.4 cannot put a zero-element row. Casacore's
+                # arcae 0.5.9 cannot put a zero-element row. Casacore's
                 # putcell records its definedness and shape without data.
                 with table(str(path), readonly=False, ack=False) as target:
                     for col in empty:

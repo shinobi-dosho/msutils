@@ -44,13 +44,13 @@ needs it:
      - xarray-ms
      - reading an MSv2 through the MSv4 schema
    * - ``reconstruction``
-     - arcae 0.5.4
+     - arcae 0.5.9
      - running the experimental MSv2 reconstruction capability probes
    * - ``convert``
      - xradio
      - writing MSv2 → MSv4
    * - ``exact-native``
-     - arcae 0.5.4, xarray, zarr
+     - arcae 0.5.9, xarray, zarr
      - bounded exact-native MSv4/Zarr → MSv2 restoration with a v2 preservation
        bundle
 

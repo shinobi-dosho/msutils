@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- The `exact-native` and `reconstruction` extras now pin arcae 0.5.9 instead
+  of 0.5.4, and exact-native restoration refuses any other version. Existing
+  preservation bundles stay valid: bundle versions, profiles, fidelity and
+  logical IDs are unchanged. arcae 0.5.8 or later is also what xarray-ms has
+  required since 0.5.13, so the extras can be installed alongside its
+  correction for baselines stored as `ANTENNA1 > ANTENNA2` (0.5.14).
+
 ## 3.2.0
 
 ### Added
