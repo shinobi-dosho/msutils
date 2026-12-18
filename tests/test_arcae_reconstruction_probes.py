@@ -9,12 +9,13 @@ first reconstruction profile must refuse until the underlying gap is closed.
 from __future__ import annotations
 
 import os
-import subprocess
-import sys
 from importlib.metadata import version
 
 import numpy as np
 import pytest
+from casacore.tables import table
+
+from msutils._tables import query
 
 arrow_tables = pytest.importorskip(
     "arcae.lib.arrow_tables", reason="arcae not installed (msutils[reconstruction])"
@@ -23,7 +24,7 @@ Table = arrow_tables.Table
 ms_descriptor = arrow_tables.ms_descriptor
 
 
-PINNED_ARCAE = "0.5.4"
+PINNED_ARCAE = "0.5.9"
 DEFAULT_SUBTABLES = {
     "ANTENNA",
     "DATA_DESCRIPTION",
@@ -241,63 +242,41 @@ def test_undefined_variable_cell_is_visible_to_capability_check(tmp_path):
     assert shapes == [[2, 3], None]
 
 
-def test_empty_keyword_array_is_untyped_in_descriptor_transport():
-    required = ms_descriptor("MAIN", complete=False)
-    complete = ms_descriptor("MAIN", complete=True)
+def test_empty_keyword_array_is_refused_by_descriptor_transport(tmp_path):
+    # A JSON [] has no element type. arcae omits such keywords from the
+    # descriptors it hands out and refuses one supplied by the caller, so an
+    # empty keyword array must reach the table some other way.
+    ms = tmp_path / "supplied-empty-keyword.ms"
+    descriptor = ms_descriptor("MAIN", complete=True)
+    assert "CATEGORY" not in descriptor["FLAG_CATEGORY"]["keywords"]
 
-    assert "CATEGORY" not in required["FLAG_CATEGORY"]["keywords"]
-    assert complete["FLAG_CATEGORY"]["keywords"]["CATEGORY"] == []
+    descriptor["FLAG_CATEGORY"]["keywords"]["CATEGORY"] = []
+    with pytest.raises(ValueError, match="Unable to parse table_desc"):
+        Table.ms_from_descriptor(str(ms), table_desc=descriptor)
+    assert not ms.exists()
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="arcae 0.5.4 descriptor JSON cannot preserve an empty array's element type",
-)
-def test_empty_string_keyword_array_preserves_native_type(tmp_path):
+@pytest.mark.parametrize("complete", [False, True])
+def test_default_empty_string_keyword_array_keeps_native_type(tmp_path, complete):
+    # Creation still adds the standard FLAG_CATEGORY::CATEGORY. TaQL is the
+    # oracle for its type: python-casacore returns a bare [], which NumPy
+    # would report as float64.
     ms = tmp_path / "typed-empty-keyword.ms"
-    writer = subprocess.run(
-        [
-            sys.executable,
-            "-c",
-            (
-                "import sys;"
-                "from arcae.lib.arrow_tables import Table, ms_descriptor;"
-                "native = Table.ms_from_descriptor("
-                "sys.argv[1], table_desc=ms_descriptor('MAIN', complete=True));"
-                "native.close()"
-            ),
-            str(ms),
-        ],
-        check=False,
-        capture_output=True,
-        text=True,
-    )
-    assert writer.returncode == 0, writer.stderr
+    with Table.ms_from_descriptor(
+        str(ms), table_desc=ms_descriptor("MAIN", complete=complete)
+    ) as main:
+        assert main.getcoldesc("FLAG_CATEGORY")["keywords"] == {"CATEGORY": []}
 
-    oracle = subprocess.run(
-        [
-            sys.executable,
-            "-c",
-            (
-                "import sys, numpy as np;"
-                "from casacore.tables import table;"
-                "native = table(sys.argv[1], ack=False);"
-                "value = native.getcolkeyword('FLAG_CATEGORY', 'CATEGORY');"
-                "native.close();"
-                "print(np.asarray(value).dtype.kind)"
-            ),
-            str(ms),
-        ],
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-    assert oracle.stdout.strip() in {"U", "S"}
+    with (
+        table(str(ms), ack=False) as main,
+        query("SELECT FLAG_CATEGORY::CATEGORY AS V FROM $1", [main]) as result,
+    ):
+        assert result.getcoldesc("V")["valueType"] == "string"
 
 
 @pytest.mark.xfail(
     strict=True,
-    reason="zero-length native array-cell creation/reopen is not established for arcae 0.5.4",
+    reason="zero-length native array-cell creation/reopen is not established for arcae 0.5.9",
 )
 def test_zero_length_variable_cell_roundtrips(tmp_path):
     ms = tmp_path / "zero-length.ms"

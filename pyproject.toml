@@ -69,12 +69,12 @@ xarray-ms = [
 # Native MSv2 reconstruction capability probes; pinning arcae keeps their
 # evidence reproducible. The same version writes exact-native column values.
 reconstruction = [
-    "arcae==0.5.4",
+    "arcae==0.5.9",
 ]
 # Exact-native bulk-value writer, pinned to the independently verified version.
 # Schema/metadata construction and read-back remain python-casacore.
 exact-native = [
-    "arcae==0.5.4",
+    "arcae==0.5.9",
     "msutils[msv4]",
 ]
 # msutils.convert: writing MSv2 -> MSv4 processing sets.

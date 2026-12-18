@@ -3,7 +3,7 @@ MSv2 reconstruction
 
 ``msutils`` exposes mapped MSv4-to-MSv2 materialisation and an opt-in,
 bounded exact-native profile. The earlier executable probes against arcae
-0.5.4 remain capability evidence for the longer-term writer. They establish
+0.5.9 remain capability evidence for the longer-term writer. They establish
 which native table operations can support the reconstruction design in
 `issue #47 <https://github.com/shinobi-dosho/msutils/issues/47>`_, and which
 cases must still refuse.
@@ -36,7 +36,7 @@ when the ``reconstruction`` extra is installed:
 
 The compatibility baseline is:
 
-* arcae 0.5.4 (``ff117d4ae4816914a475e2d9997f4502190cecd9``);
+* arcae 0.5.9 (``f4713756c2519a317ac76540ddef4da827f4c73f``);
 * Python 3.11–3.13, matching the project test matrix;
 * local directory-backed Measurement Sets.
 
@@ -76,7 +76,7 @@ demonstrate it.
    * - Boolean, string, complex and special floats
      - supported
      - Value and descriptor probes cover flags, scalar strings, complex64
-       data, signed zero, NaN and infinities. Arcae 0.5.4 exposes a native
+       data, signed zero, NaN and infinities. Arcae 0.5.9 exposes a native
        BOOLEAN column to NumPy as ``uint8`` rather than ``bool``.
    * - Explicit descriptors and data managers
      - supported
@@ -103,7 +103,9 @@ demonstrate it.
      - python-casacore's typed empty arrays retain their native dtype and
        shape. A bare empty list is accepted only when TaQL confirms a string
        keyword; TaQL promotes narrow numeric types, so an ambiguous numeric
-       list refuses.
+       list refuses. Arcae's JSON descriptors cannot carry an empty array:
+       ``ms_descriptor`` omits it and table creation refuses one, so
+       python-casacore writes these keywords.
    * - Relocating a staged MS with linked optional subtables
      - supported
      - After a parent-directory rename, the optional-subtable keyword resolves
@@ -314,10 +316,11 @@ before a bundle can be bound to it.
 Dependency boundary
 -------------------
 
-The ``exact-native`` extra pins arcae 0.5.4 for bounded column-value writes.
+The ``exact-native`` extra pins arcae 0.5.9 for bounded column-value writes.
 Schema creation, descriptors, storage managers, table and column keywords,
-subtable references and table info still use python-casacore: arcae 0.5.4
-has no generic table-creation or keyword/info setters. Those handles close
+subtable references and table info still use python-casacore. Arcae 0.5.9 can
+create generic tables and set keywords, but its JSON transport drops the type
+of an empty keyword array, and it has no table-info setter. Those handles close
 before each table is reopened by arcae with one instance and a cache size of
 one. Writes select explicit native row indices, process columns serially,
 and use bounded row batches. Casacore writes defined zero-element cells,
@@ -361,7 +364,7 @@ concurrency is bounded; it does not establish support for the new backend.
 
 That assessment kept the pin unchanged. The alpha requires
 ``arcae>=0.4.0a14,<0.5``, which conflicts with the independent
-``reconstruction`` probe's 0.5.4 pin.
+``reconstruction`` probe's pin, 0.5.4 at the time.
 It identified the dependency conflict and unbounded table handles as
 migration constraints. ``msutils`` already declares python-casacore directly
 and requires Python 3.11 or later. The assessed writer used the public

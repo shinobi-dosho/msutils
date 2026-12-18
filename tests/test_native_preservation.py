@@ -1012,7 +1012,7 @@ def test_failed_writer_removes_private_candidate(zarr_lib, tmp_path):
 # Restoration (arcae)
 
 
-@pytest.mark.parametrize("installed", ["0.4.0a14", "0.5.3", "0.5.5", "0.6.0"])
+@pytest.mark.parametrize("installed", ["0.4.0a14", "0.5.4", "0.5.8", "0.5.10", "0.6.0"])
 def test_writer_refuses_untested_backend_versions(monkeypatch, installed):
     # Exact restoration is fail-closed even if a caller overrides the package
     # pin; rejecting happens before importing the optional backend or writing.
@@ -1021,7 +1021,7 @@ def test_writer_refuses_untested_backend_versions(monkeypatch, installed):
     monkeypatch.setattr(metadata, "version", lambda name: installed)
     refusal = _refusal("arcae-version", native.ArcaeWriter)
     assert installed in refusal.reason
-    assert "0.5.4" in refusal.reason
+    assert native._TESTED_ARCAE in refusal.reason
 
 
 def _assert_same_tables(old_path, new_path, suffixes):
