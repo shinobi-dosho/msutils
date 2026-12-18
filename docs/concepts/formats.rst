@@ -97,9 +97,15 @@ needs neither installed.
   numbered in observing order. Rows are shared only when all their values are
   equal. Ids may therefore differ from the original MSv2's, and subtable rows
   no visibility refers to are gone.
-* **Missing rows.** MSv4 stores a full time by baseline grid and pads what the
-  MSv2 did not have. Padded partitions are refused for now, and so are
-  partitions with mixed integration times where the export says so.
+* **Missing rows.** MSv4 stores a full time by baseline grid, and both
+  exporters pad the rows an MSv2 did not have with NaN. Samples whose ``UVW``,
+  ``TIME_CENTROID`` and ``EFFECTIVE_INTEGRATION_TIME`` are all NaN are padding
+  and are not written, whatever their flags, weights or visibilities. If only
+  some of the three are NaN, the row is real and is kept. ``NaN`` ``UVW`` in a
+  tree without the other two is refused, because the two cases cannot be told
+  apart.
+* **Mixed integration times.** A partition whose export marks its integration
+  time as mixed is refused for now.
 
 The table is written to a private directory beside ``outpath``, every ``MAIN``
 value is read back with python-casacore, and the table is then renamed into

@@ -105,7 +105,8 @@ class PartitionPlan:
         return self.ds.sizes["frequency"], self.ds.sizes["polarization"]
 
     @property
-    def nrows(self) -> int:
+    def nsamples(self) -> int:
+        """Size of the time x baseline grid, padding included."""
         return len(self.time) * len(self.antenna1)
 
 

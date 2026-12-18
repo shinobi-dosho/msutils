@@ -18,13 +18,13 @@
   `CORRECTED_DATA` and `MODEL_DATA` instead of refusing them.
 - `to_msv2()` logs a warning naming the MSv4 content it leaves out, such as
   pointing data and custom columns.
-- `to_msv2()` refuses a partition padded for rows missing from the original
-  MSv2. It used to write the padding as rows with NaN `UVW`.
 - `rowchunk` now defaults to at most 64 time samples, and fewer for wide
   partitions, so that one block of visibilities stays near 256 MiB.
 
 ### Fixed
 
+- `to_msv2()` no longer writes the padding MSv4 uses for missing rows as rows
+  with NaN `UVW`. The new table has only the rows the original had.
 - `to_msv2()` gave every field in a partition the phase centre of the first
   one. Partitions holding several fields, which xarray-ms can produce, came
   back with wrong `FIELD::PHASE_DIR` values.
