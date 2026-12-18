@@ -59,6 +59,7 @@ pip install "msutils[msv4]"            # + read MSv4 processing sets (xarray, za
 pip install "msutils[xarray-ms]"       # + read an MSv2 through the MSv4 schema
 pip install "msutils[reconstruction]"  # + experimental arcae reconstruction probes
 pip install "msutils[convert]"         # + write MSv2 -> MSv4 (xradio)
+pip install "msutils[materialize]"     # + write MSv4 -> MSv2 (arcae, xarray, zarr)
 pip install "msutils[exact-native]"    # + exact-native MSv4/Zarr -> MSv2 restoration (arcae, xarray, zarr)
 pip install "msutils[all]"             # everything
 ```
