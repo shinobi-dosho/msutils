@@ -8,7 +8,7 @@ result so the output can be inspected with the same code as the input.
 The mapped writer fills an MSv2 from the MSv4 arrays and derives MSv2 row
 weights; it needs ``msutils[materialize]``. The opt-in
 exact-native writer restores a data-only native preservation bundle (schema
-``msutils-native-preservation/v2``: a manifest plus a Zarr v3 payload) that
+``msutils-native-preservation/v3``: a manifest plus a Zarr v3 payload) that
 is bound to the MSv4 tree by its :func:`~msutils.logical_id`, so a lossless
 rechunk or recompression of either tree keeps the pair valid. It does not
 consume MSv4 array values. Writing MSv4 needs ``msutils[convert]``.
@@ -44,6 +44,12 @@ LOGGER = logging.getLogger(__name__)
 #: Extra keys ``partition_scheme`` accepts. MSv4 always partitions by spectral
 #: window, polarization setup and observation mode; these subdivide further.
 PARTITION_KEYS = ("FIELD_ID", "SCAN_NUMBER", "STATE_ID", "ANTENNA1")
+
+#: Default ``main_chunksize`` for xradio, in GiB of visibilities. Without one
+#: xradio writes each partition as a single chunk, which for a long scan passes
+#: the 2 GiB that :func:`~msutils.logical_id` and preservation accept. xradio
+#: assumes 8-byte visibilities when sizing, so this leaves room for 16-byte ones.
+_MAIN_CHUNK_GIB = 0.25
 
 
 def to_msv2(
@@ -89,8 +95,10 @@ def to_msv2(
             bundle recorded (any lossless re-layout of either tree is
             accepted) but does not consume its array values. The fidelity
             name describes the guarantee, which is unchanged; the bundle
-            format is ``msutils-native-preservation/v2``, and bundles written
-            before that are refused with ``bundle-version``.
+            format is ``msutils-native-preservation/v3``. A v2 bundle, from
+            msutils 3.2.0 or earlier, is accepted, but does not record the
+            types of scalar keywords: they are restored with casacore's
+            widest type, and a warning names them.
         preservation: Bundle from :func:`capture_native_preservation`.
         expected_native_logical_id: Exact mode only. A native logical ID the
             caller holds independently of the bundle (for example from its
@@ -142,24 +150,31 @@ def capture_native_preservation(
 ):
     """Capture a versioned, data-only exact-native bundle for one MSv4 state.
 
-    Fixed-shape, fully-defined or wholly-undefined columns are supported;
-    mixed undefinedness and ragged cells are refused before publication.
+    Fixed-shape, fully-defined or wholly-undefined columns are supported,
+    and so are record columns such as ``SOURCE.SOURCE_MODEL``; mixed
+    undefinedness and ragged cells are refused before publication.
 
     The bundle is a new directory holding ``manifest.json`` and
     ``native.zarr``, a Zarr v3 hierarchy with one group per table and one
-    array per defined column in the column's exact casacore type. It records
+    array per defined column in the column's exact casacore type (a record
+    column is an array of canonical typed text, one string per row). It records
     three logical IDs -- the MSv4 tree's, the payload's and the native MS's
     (:func:`native_logical_id`) -- and is read back and re-hashed before it
     is published. Needs ``msutils[msv4]`` (zarr).
+
+    Files inside the MS that none of its tables reference, such as images left
+    by a calibration task, are not captured. The manifest lists them under
+    ``not_preserved``, and a warning names them here and when restoring.
 
     Args:
         source_ms: The native MSv2 the MSv4 tree was exported from.
         msv4: The MSv4 Zarr v3 tree to bind the bundle to.
         bundle: New directory to create (refused if it exists).
         block_rows: Rows per payload chunk. ``None`` (default) sizes chunks
-            to about 64 MiB decoded (4096 rows for strings). It is a storage
-            choice only: it does not change any logical ID, and a chunk above
-            2 GiB decoded is refused with ``chunk-size``.
+            to about 64 MiB decoded (4096 rows for strings). A chunk of
+            records never exceeds 32 rows. It is a storage choice only: it
+            does not change any logical ID, and a chunk above 2 GiB decoded is
+            refused with ``chunk-size``.
         semantic_filters: Optional lossless storage selection: ``packbits`` for
             boolean columns, ``delta`` for integer columns, or ``packbits-delta``
             for both. Other columns retain Zstd. Native dtypes, preservation
@@ -182,6 +197,8 @@ def native_logical_id(ms: str) -> str:
     the profile exactly as :func:`capture_native_preservation` does. Needs
     only the base install; holds read locks while the MS's files are hashed
     twice (to detect concurrent writers) and every defined cell is read once.
+    Reading a record column needs a writable temporary directory, outside the
+    MS, for casacore's printed form of up to 32 rows at a time.
     """
     from ._native_preservation import native_logical_id as native
 
@@ -191,14 +208,15 @@ def native_logical_id(ms: str) -> str:
 def verify_native_preservation(msv4: str, bundle: str) -> NativePreservationIds:
     """Check a preservation bundle against its MSv4 tree without writing anything.
 
-    Performs every check exact-native restoration performs before writing:
-    bundle version and structure, the payload's reading policy and layout,
-    every column digest, and the recomputed payload, native and MSv4 logical
-    IDs. Returns those IDs; refuses with :class:`NativePreservationRefusal`.
-    Costs one full read of the payload and one of the MSv4 tree. A string
-    chunk's decoded size cannot be bounded in advance, so an untrusted bundle
-    or tree can exhaust memory rather than refuse. Needs ``msutils[msv4]``
-    (zarr).
+    Performs every check exact-native restoration performs before writing, in
+    its order: bundle version and structure, the MSv4 tree's logical ID, the
+    payload's reading policy and layout, every column digest, the recomputed
+    payload and native logical IDs, and every payload record. Returns the
+    three IDs; refuses with :class:`NativePreservationRefusal`. Costs one full
+    read of the payload, a second of its record columns, and one of the MSv4
+    tree. A string chunk's decoded size cannot be bounded in advance, so an
+    untrusted bundle or tree can exhaust memory rather than refuse. Needs
+    ``msutils[msv4]`` (zarr).
     """
     from ._native_preservation import verify_native_preservation as verify
 
@@ -227,7 +245,13 @@ def to_msv4(
         with_pointing: Carry the POINTING subtable across. Turning this off
             is worthwhile when POINTING is large and unused.
         storage_backend: ``"zarr"`` (default) or ``"netcdf"``.
-        kwargs: Passed through to xradio unchanged.
+        kwargs: Passed through to xradio unchanged. ``main_chunksize``
+            defaults to 0.25 GiB of visibilities per chunk. Pass a dict of
+            sizes, such as ``{"time": 64}``, to choose the chunks yourself,
+            or ``None`` for one chunk per partition; a chunk above 2 GiB
+            cannot be hashed or paired with a preservation bundle. Chunks do
+            not limit memory: xradio loads each partition whole, so split a
+            large MS with ``partition_scheme``.
 
     Returns:
         An :class:`~msutils.info.MSInfo` describing the converted set.
@@ -256,6 +280,7 @@ def to_msv4(
     LOGGER.info(
         "Converting %s -> %s (MSv4, partition_scheme=%s)", msname, outpath, scheme or "default"
     )
+    kwargs.setdefault("main_chunksize", _MAIN_CHUNK_GIB)
     convert_msv2_to_processing_set(
         in_file=str(msname),
         out_file=str(outpath),

@@ -2,14 +2,35 @@
 
 ## Unreleased
 
+### Added
+
+- Exact-native hashing, preservation, verification and reconstruction support
+  record-valued columns such as `SOURCE.SOURCE_MODEL`, which previously refused
+  with `column-type` (#79). Nested field names and order, scalar types, array
+  dtypes and shapes, and exact values are preserved and covered by the native
+  logical ID. An MS with a record column uses the new profile
+  `fixed-shape-defined-or-empty/v3` and `msutils-native-model/v3`; every other
+  MS keeps its profile, native ID and bundle form, and existing bundles remain
+  readable. casacore reports every record cell as defined and reads an
+  unwritten one as `{}`, so those two are not distinguished. A nested type that
+  cannot be restored exactly refuses, and `NativePreservationRefusal.field`
+  gives the path of the field.
+
 ### Changed
 
 - The `exact-native` and `reconstruction` extras now pin arcae 0.5.9 instead
   of 0.5.4, and exact-native restoration refuses any other version. Existing
-  preservation bundles stay valid: bundle versions, profiles, fidelity and
-  logical IDs are unchanged. arcae 0.5.8 or later is also what xarray-ms has
-  required since 0.5.13, so the extras can be installed alongside its
-  correction for baselines stored as `ANTENNA1 > ANTENNA2` (0.5.14).
+  preservation bundles stay valid, and their logical IDs are unchanged.
+  arcae 0.5.8 or later is also what xarray-ms has required since 0.5.13, so
+  the extras can be installed alongside its correction for baselines stored
+  as `ANTENNA1 > ANTENNA2` (0.5.14).
+- New preservation bundles use schema `msutils-native-preservation/v3`, which
+  msutils 3.2.0 and earlier refuse. Schema v2 bundles are still read. Native
+  logical IDs are unchanged.
+- `to_msv4()` and `msutils convert` store visibilities in chunks of at most
+  about 0.25 GiB instead of one chunk per partition. Chunks above 2 GiB could
+  not be hashed or paired with a preservation bundle. `main_chunksize` still
+  overrides it.
 - `to_msv2()` in its default `mapped` mode, and `msutils materialize`, use a
   new writer built on arcae. They now need the new `materialize` extra instead
   of `msv4`. Bulk columns are tiled, and every value is read back with
@@ -33,6 +54,17 @@
 - `to_msv2()` merged all observations and processors into ID 0, set feed
   receptor angles to zero, dropped the sign of descending channel widths and
   lost uneven ones, and labelled GEO frequencies TOPO.
+- Exact-native restoration widened numeric scalar keywords: `MS_VERSION` came
+  back as `Double` instead of `Float`, and `Int` keywords as `Int64`. Nothing
+  reported it, because python-casacore hides the type. Bundles now record the
+  types, and restoration writes and verifies them. A schema v2 bundle does not
+  hold them, so restoring one logs a warning that names the keywords affected.
+- Files inside an MS that none of its tables reference, such as images CASA
+  leaves there, were dropped by exact-native preservation without notice. They
+  are still not preserved, but the bundle now lists them and a warning names
+  them at capture and at restoration.
+- A restored scalar string cell that differs from the bundle refuses with
+  `verify-cell` naming its row, instead of raising `AttributeError`.
 
 ## 3.2.0
 

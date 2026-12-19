@@ -4,7 +4,7 @@ The bundle records every supported native table component.  It deliberately
 does not contain casacore table files: a target is built afresh, with a
 writer adapter that can later be replaced without changing the bundle.
 
-Bundle schema ``msutils-native-preservation/v2`` is a directory holding
+Bundle schema ``msutils-native-preservation/v3`` is a directory holding
 exactly ``manifest.json`` (descriptors, info, managers, keywords, references,
 definedness, digests) and ``native.zarr``, a Zarr v3 hierarchy with one group
 per table and one array per defined column. Both the payload and the
@@ -18,11 +18,21 @@ Three identities are recorded and recomputed on every plan:
   writer never reads MSv4 values);
 * ``payload.logical_id`` -- ``native.zarr`` as stored;
 * ``native_logical_id`` -- the logical hash of a *virtual* tree of the
-  native MSv2 (``msutils-native-model/v1`` or ``/v2``: one group per table whose
-  attributes are the canonical native metadata, one array per defined
-  column). It is computed identically from a live MSv2, from the bundle and
-  from a materialised target, which is what lets a caller re-validate a
-  restored MS against the state it came from.
+  native MSv2 (``msutils-native-model/v1``, ``/v2`` or ``/v3``: one group per
+  table whose attributes are the canonical native metadata, one array per
+  defined column). It is computed identically from a live MSv2, from the
+  bundle and from a materialised target, which is what lets a caller
+  re-validate a restored MS against the state it came from.
+
+A record column (model v3) is one string array in both trees: the canonical
+typed text of each row's record. python-casacore's ``getcell`` drops the
+width of a record's numeric scalars, so they are read from casacore's own
+printed form (``table.toascii``, through a private temporary file). Anything
+that form does not settle is refused, never guessed.
+
+The types of numeric scalar keywords are lost the same way and recovered the
+same way, from ``SHOW TABLE``. The bundle records them beside the keywords. No
+logical ID covers them, so every existing native ID stands.
 """
 
 from __future__ import annotations
@@ -33,14 +43,16 @@ import ctypes
 import errno
 import hashlib
 import json
+import logging
 import math
 import os
 import re
 import shutil
 import tempfile
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass
+from itertools import zip_longest
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Literal
@@ -68,14 +80,22 @@ from .logical import (
     _tree_digests,
 )
 
-SCHEMA = "msutils-native-preservation/v2"
+LOGGER = logging.getLogger(__name__)
+
+SCHEMA = "msutils-native-preservation/v3"
 PROFILE = "fixed-shape-defined-or-empty/v1"
 NATIVE_MODEL = "msutils-native-model/v1"
 PROFILE_V2 = "fixed-shape-defined-or-empty/v2"
 NATIVE_MODEL_V2 = "msutils-native-model/v2"
+PROFILE_V3 = "fixed-shape-defined-or-empty/v3"
+NATIVE_MODEL_V3 = "msutils-native-model/v3"
 _SCHEMA_V1 = "msutils-native-preservation/v1"
+#: Still read. It lacks ``keyword_types`` and ``not_preserved``.
+_SCHEMA_V2 = "msutils-native-preservation/v2"
 _PAYLOAD = "native.zarr"
 _MANAGER_TYPES = {"StandardStMan", "IncrementalStMan", "TiledColumnStMan", "TiledShapeStMan"}
+#: Files casacore itself writes into a table directory.
+_TABLE_FILE = re.compile(r"table\.(?:dat|info|lock|mf|mfh5|f\d+\w*)\Z")
 _IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
 _SHA256 = re.compile(r"[0-9a-f]{64}\Z")
 _MAX_MANIFEST_BYTES = 64 * 1024 * 1024
@@ -98,6 +118,7 @@ _MANIFEST_KEYS = {
     "tables",
     "coverage",
     "created_by",
+    "not_preserved",
 }
 _COLUMN_KEYS = {"name", "defined", "shape", "dtype", "digest"}
 _TABLE_KEYS = {
@@ -110,11 +131,13 @@ _TABLE_KEYS = {
     "references",
     "columns",
     "components",
+    "keyword_types",
 }
 
 #: casacore ``valueType`` -> logical tag and Zarr ``data_type`` of the payload.
-#: Anything else (``ushort``, ``char``, records, tables) is refused before any
-#: cell is read: python-casacore cannot even read ``ushort`` cells.
+#: Records are stored as text (see ``_RECORD``). Anything else (``ushort``,
+#: ``char``, tables) is refused before any cell is read: python-casacore cannot
+#: even read ``ushort`` cells.
 _VALUE_TYPES = {
     "boolean": "bool",
     "uchar": "uint8",
@@ -132,9 +155,41 @@ _NUMPY = {tag: np.dtype(tag) for tag in _VALUE_TYPES.values() if tag != "string"
 # Planning estimate for one string element when sizing a read batch.
 _STRING_ITEM_BYTES = 64
 
+#: casacore ``valueType`` and manifest ``dtype`` of a record column.
+_RECORD = "record"
+#: casacore's printed type name -> dtype, for every numeric or boolean type
+#: python-casacore writes into a record as the type it read. ``uChar`` is
+#: absent: it would be written back as ``Int`` or ``Short``.
+_RECORD_TYPES = {
+    "Bool": "bool",
+    "Short": "int16",
+    "Int": "int32",
+    "uInt": "uint32",
+    "Int64": "int64",
+    "Float": "float32",
+    "Double": "float64",
+    "Complex": "complex64",
+    "DComplex": "complex128",
+}
+_RECORD_SCALAR = re.compile(rb"(\w+) ([^\n]*)\n")
+_RECORD_ARRAY = re.compile(
+    rb"(\w+) array with shape \[([^]\n]*)\](?:, first values:)?\n( *)\[[^\n]*\]\n"
+)
+_REST_OF_LINE = re.compile(rb"[^\n]*\n")
+#: Ceiling on one record's canonical text.
+_MAX_RECORD_BYTES = 64 * 1024 * 1024
+_MAX_RECORD_DEPTH = 32
+#: Most record rows per payload chunk and per read.
+_RECORD_ROWS = 32
+
 
 class NativePreservationRefusal(ValueError):
-    """A structured, preflight refusal for content outside the exact profile."""
+    """A structured, preflight refusal for content outside the exact profile.
+
+    ``table``, ``column`` and ``row`` locate the content where that is known.
+    ``field`` is the path of names inside a record cell, ``()`` for the record
+    as a whole, and ``None`` for anything that is not a record cell.
+    """
 
     def __init__(
         self,
@@ -144,10 +199,13 @@ class NativePreservationRefusal(ValueError):
         table: str | None = None,
         column: str | None = None,
         row: int | None = None,
+        field: tuple[str, ...] | None = None,
     ):
         self.code, self.table, self.column, self.row = code, table, column, row
-        self.reason = reason
+        self.reason, self.field = reason, field
         location = "/".join(str(value) for value in (table, column, row) if value is not None)
+        if field:
+            location += " field " + "/".join(repr(name) for name in field)
         super().__init__(f"{code}{f' at {location}' if location else ''}: {reason}")
 
 
@@ -211,17 +269,49 @@ def _source_state(root: Path) -> list[tuple[str, int, str]]:
     return state
 
 
+def _not_preserved(
+    state: list[tuple[str, int, str]], table_ids: Iterable[str]
+) -> list[dict[str, Any]]:
+    """Files of the source that belong to no table in the closure, so are not in the bundle.
+
+    Each entry is a file or a whole directory directly inside a table's directory.
+    """
+    subtables = set(table_ids) - {"MAIN"}
+    found: dict[str, dict[str, Any]] = {}
+    for path, size, _ in state:
+        parts = path.split("/")
+        owner = parts[:1] if len(parts) > 1 and parts[0] in subtables else []
+        inside = parts[len(owner) :]
+        if len(inside) == 1 and _TABLE_FILE.match(inside[0]):
+            continue
+        name = "/".join((*owner, inside[0]))
+        entry = found.setdefault(name, {"path": name, "files": 0, "bytes": 0})
+        entry["files"] += 1
+        entry["bytes"] += size
+    return [found[name] for name in sorted(found)]
+
+
+def _warn_not_preserved(entries: Sequence[dict[str, Any]], message: str, subject: object) -> None:
+    if not entries:
+        return
+    shown = ", ".join(repr(entry["path"]) for entry in entries[:10])
+    more = f" and {len(entries) - 10} more" if len(entries) > 10 else ""
+    LOGGER.warning(
+        message, subject, sum(entry["bytes"] for entry in entries) / 1e6, f"{shown}{more}"
+    )
+
+
 def _manager_identity(managers: dict[str, Any], model: str = NATIVE_MODEL) -> dict[str, Any]:
     """Return storage-manager state relevant to canonical native identity.
 
     V1 excludes only ``StandardStMan.SPEC.IndexLength``, a regenerated
-    physical index length. V2 retains manager type, name, column bindings
+    physical index length. V2 and v3 retain manager type, name, column bindings
     and declared settings, while excluding outer ``SEQNR`` and regenerated
     physical fields: Standard ``IndexLength``, tiled ``HYPERCUBES`` and
-    nested ``SEQNR``, and TiledShape ``IndexSize``. Both versions preserve
+    nested ``SEQNR``, and TiledShape ``IndexSize``. Every version preserves
     the raw source record in the bundle.
     """
-    if model == NATIVE_MODEL_V2:
+    if model in (NATIVE_MODEL_V2, NATIVE_MODEL_V3):
         identity = {}
         for manager in managers.values():
             kind = manager.get("TYPE")
@@ -495,7 +585,7 @@ def _references(keywords: dict[str, Any], owner: Path, source: Path, table_id: s
     ordinary, references = {}, {}
     for name, value in keywords.items():
         _require_identifier(name, "keyword/reference", table_id=table_id)
-        if isinstance(value, str) and value.startswith("Table: "):
+        if _is_reference(value):
             raw = Path(value[7:])
             target = (raw if raw.is_absolute() else owner / raw).resolve(strict=True)
             try:
@@ -563,7 +653,9 @@ def _native_tree_id(
 def _version_for_tables(
     tables: list[dict[str, Any]] | tuple[dict[str, Any], ...],
 ) -> tuple[str, str]:
-    """Keep historical identity for sources already supported by v1."""
+    """Keep historical identity for sources already supported by v1 or v2."""
+    if any(col["dtype"] == _RECORD for item in tables for col in item["columns"]):
+        return PROFILE_V3, NATIVE_MODEL_V3
     for item in tables:
         if any(m["TYPE"].startswith("Tiled") for m in _decode(item["managers"]).values()):
             return PROFILE_V2, NATIVE_MODEL_V2
@@ -670,6 +762,9 @@ def _table_metadata(tab: Any, path: Path, table_id: str, source: Path) -> dict[s
     types = {}
     for name in names:
         value_type = desc[name].get("valueType")
+        if value_type == _RECORD:
+            types[name] = _RECORD
+            continue
         if value_type not in _VALUE_TYPES:
             raise NativePreservationRefusal(
                 "column-type",
@@ -691,15 +786,27 @@ def _table_metadata(tab: Any, path: Path, table_id: str, source: Path) -> dict[s
     }
 
 
-def _definedness(tab: Any, names: list[str]) -> dict[str, np.ndarray]:
-    """Per-row definedness of every column in one TaQL pass that reads no cells."""
-    if not names or not tab.nrows():
-        return {name: np.zeros(tab.nrows(), dtype=bool) for name in names}
+def _definedness(tab: Any, types: dict[str, str]) -> dict[str, np.ndarray]:
+    """Per-row definedness of every column in one TaQL pass that reads no cells.
+
+    TaQL does not know record columns, so those are asked cell by cell.
+    """
+    nrows = tab.nrows()
+    if not nrows:
+        return {name: np.zeros(0, dtype=bool) for name in types}
+    records = {
+        name: np.array([tab.iscelldefined(name, row) for row in range(nrows)], dtype=bool)
+        for name, tag in types.items()
+        if tag == _RECORD
+    }
+    names = [name for name in types if name not in records]
+    if not names:
+        return records
     # Names are identifiers (checked by the caller); the backslash escapes
     # TaQL keywords such as FROM or F used as column names.
     columns = ", ".join(f"ISDEFINED(\\{name}) AS D{index}" for index, name in enumerate(names))
     with _tables.query(f"SELECT {columns} FROM $1", [tab]) as result:
-        return {
+        return records | {
             name: np.asarray(result.getcol(f"D{index}"), dtype=bool)
             for index, name in enumerate(names)
         }
@@ -744,6 +851,8 @@ def _chunk_rows(
     column: str,
 ) -> int:
     """Rows per payload chunk, bounded by the decoded-chunk ceilings."""
+    if tag == _RECORD:
+        return min(block_rows or _RECORD_ROWS, _RECORD_ROWS, nrows)
     cells = math.prod(shape)
     if tag == "string":
         if block_rows is None:
@@ -778,6 +887,8 @@ def _column_values(
     tab: Any, name: str, tag: str, shape: tuple[int, ...], start: int, count: int, table_id: str
 ) -> np.ndarray:
     """Rows ``[start, start + count)`` of a column in the payload's exact dtype."""
+    if tag == _RECORD:
+        return _record_values(tab, name, start, count, table_id)
     raw = tab.getcol(name, start, count)
     want = (count, *shape)
     if tag == "string":
@@ -848,6 +959,450 @@ def _column_values(
             row=start,
         )
     return array
+
+
+# --------------------------------------------------------------------------
+# Record cells
+
+
+def _payload_tag(tag: str) -> str:
+    """Logical and Zarr type of a column's payload array."""
+    return "string" if tag == _RECORD else tag
+
+
+def _is_string_array(value: Any) -> bool:
+    """Whether ``value`` is python-casacore's form of a string array of rank two or more."""
+    return (
+        isinstance(value, dict)
+        and set(value) == {"shape", "array"}
+        and isinstance(value["shape"], list)
+        and 2 <= len(value["shape"]) <= _MAX_METADATA_RANK
+        and all(type(extent) is int and extent >= 0 for extent in value["shape"])
+        and isinstance(value["array"], list)
+        and len(value["array"]) == math.prod(value["shape"])
+    )
+
+
+def _check_record(record: dict[str, Any], path: tuple[str, ...] = ()) -> None:
+    """Refuse any record python-casacore would not write back as it read it.
+
+    Capture applies this to the ``getcell`` value and planning to the decoded
+    payload, so the two accept the same records.
+    """
+
+    def refuse(reason: str, field: tuple[str, ...], code: str = "record-value"):
+        return NativePreservationRefusal(code, reason, field=field)
+
+    def check_text(text: Any, what: str, field: tuple[str, ...], forbidden: str = "\0") -> None:
+        if not isinstance(text, str):
+            raise refuse(f"{what} is {type(text).__name__}, not a string", field)
+        try:
+            text.encode()
+        except UnicodeEncodeError:
+            raise refuse(f"{what} is not valid UTF-8", field) from None
+        for character in forbidden:
+            if character in text:
+                raise refuse(f"{what} holds {character!r}, which cannot be preserved", field)
+
+    if len(path) >= _MAX_RECORD_DEPTH:
+        raise refuse(f"records nest deeper than {_MAX_RECORD_DEPTH}", path)
+    if "shape" in record and "array" in record:
+        raise refuse(
+            "python-casacore cannot write a record with both 'shape' and 'array' fields", path
+        )
+    for name, item in record.items():
+        field = (*path, name)
+        # python-casacore truncates a name or string at NUL when writing.
+        check_text(name, "field name", field)
+        if isinstance(item, list) or _is_string_array(item):
+            for element in item if isinstance(item, list) else item["array"]:
+                # casacore prints array elements unescaped, one array per line.
+                check_text(element, "string array element", field, "\0\n")
+        elif isinstance(item, dict):
+            _check_record(item, field)
+        elif isinstance(item, str):
+            check_text(item, "string", field)
+        elif isinstance(item, np.ndarray):
+            if item.shape == (0,) and item.dtype == np.dtype("U1"):
+                continue
+            known = item.dtype.isnative and item.dtype.name in _RECORD_TYPES.values()
+            if not known or not item.ndim:
+                raise refuse(f"unsupported array of {item.dtype}, rank {item.ndim}", field)
+            if item.ndim > _MAX_METADATA_RANK or item.nbytes > _MAX_METADATA_BYTES:
+                raise refuse("array exceeds metadata ceiling", field, "record-size")
+        elif not isinstance(item, (bool, int, float, complex)) and not (
+            isinstance(item, np.number) and item.dtype.name in _RECORD_TYPES.values()
+        ):
+            raise refuse(f"unsupported type {type(item).__name__}", field)
+
+
+class _RecordText:
+    """Cursor over casacore's printed form of record cells; never skips a byte."""
+
+    def __init__(self, data: bytes):
+        self.data, self.position = data, 0
+
+    def refusal(self, field: tuple[str, ...]) -> NativePreservationRefusal:
+        return NativePreservationRefusal(
+            "record-type",
+            "casacore's printed record does not match the cell, so its types are unknown",
+            field=field,
+        )
+
+    def literal(self, expected: bytes, field: tuple[str, ...]) -> None:
+        if not self.data.startswith(expected, self.position):
+            raise self.refusal(field)
+        self.position += len(expected)
+
+    def match(self, pattern: re.Pattern[bytes], field: tuple[str, ...]) -> tuple[bytes, ...]:
+        match = pattern.match(self.data, self.position)
+        if match is None:
+            raise self.refusal(field)
+        self.position = match.end()
+        return match.groups()
+
+
+def _narrow(item: int | float | complex, kind: str) -> np.generic | None:
+    """``item`` as casacore's ``kind``, or ``None`` if ``kind`` does not read back as ``item``."""
+    dtype = _RECORD_TYPES.get(kind)
+    if dtype is None:
+        return None
+    with np.errstate(all="ignore"):
+        value = np.asarray(item).astype(dtype)[()]
+    # ``item()`` widens exactly as python-casacore does on read.
+    same = (
+        type(value.item()) is type(item)
+        and np.asarray(value.item()).tobytes() == np.asarray(item).tobytes()
+    )
+    return value if same else None
+
+
+def _typed_record(
+    record: dict[str, Any], text: _RecordText, indent: bytes = b"  ", path: tuple[str, ...] = ()
+) -> dict[str, Any]:
+    """``record`` with each numeric scalar as the numpy scalar of its stored type.
+
+    ``record`` is a checked ``getcell`` value and ``text`` stands at its first
+    field. Every value is compared with the text wherever that is exact.
+    """
+    typed: dict[str, Any] = {}
+    for name, item in record.items():
+        field = (*path, name)
+        text.literal(indent + name.encode() + b": ", field)
+        if isinstance(item, dict) and not _is_string_array(item):
+            text.literal(b"{\n", field)
+            typed[name] = _typed_record(item, text, indent + b"  ", field)
+            text.literal(indent + b"}\n", field)
+        elif isinstance(item, str):
+            text.literal(b'String "' + item.encode() + b'"\n', field)
+            typed[name] = item
+        elif isinstance(item, (dict, list, np.ndarray)):
+            kind, extents, margin = text.match(_RECORD_ARRAY, field)
+            if isinstance(item, np.ndarray):
+                shape, same = item.shape, _RECORD_TYPES.get(kind.decode()) == item.dtype.name
+            else:
+                shape = item["shape"] if isinstance(item, dict) else [len(item)]
+                same = kind == b"String"
+            # casacore prints its own axis order, the reverse of numpy's.
+            printed = ", ".join(str(extent) for extent in reversed(shape)).encode()
+            if not same or extents != printed or margin != indent + b"  ":
+                raise text.refusal(field)
+            typed[name] = item
+        else:
+            kind, printed = text.match(_RECORD_SCALAR, field)
+            if kind.decode() not in _RECORD_TYPES:
+                raise NativePreservationRefusal(
+                    "record-type",
+                    f"python-casacore cannot write a {kind.decode()} scalar back",
+                    field=field,
+                )
+            value = _narrow(item, kind.decode())
+            if value is None or (isinstance(item, int) and printed != str(int(item)).encode()):
+                raise text.refusal(field)
+            typed[name] = item if isinstance(item, bool) else value
+    return typed
+
+
+def _record_text(record: dict[str, Any]) -> str:
+    """Canonical text of a typed record: fields in casacore's order, every scalar typed."""
+
+    def encode(value: Any) -> Any:
+        if isinstance(value, dict) and not _is_string_array(value):
+            return {
+                "$type": "dict",
+                "items": [[name, encode(item)] for name, item in value.items()],
+            }
+        if isinstance(value, np.generic):
+            return {
+                "$type": "typed-scalar",
+                "dtype": value.dtype.str,
+                "base64": base64.b64encode(value.tobytes()).decode("ascii"),
+            }
+        if isinstance(value, list) and not value:
+            # How an empty string vector reads; [] would be written as Int.
+            value = np.empty(0, dtype="U1")
+        return _encode(value)
+
+    text = _json_bytes(encode(record)).decode("ascii")
+    if len(text) > _MAX_RECORD_BYTES:
+        raise NativePreservationRefusal(
+            "record-size",
+            f"canonical record is {len(text)} bytes; limit is {_MAX_RECORD_BYTES}",
+            field=(),
+        )
+    return text
+
+
+def _record_from_text(text: Any, table_id: str, column: str, row: int) -> dict[str, Any]:
+    """The typed record of one payload string, refusing any text capture would not write."""
+
+    def decode(value: Any) -> Any:
+        kind = value["$type"]
+        if kind == "dict":
+            return {name: decode(item) for name, item in value["items"]}
+        if kind == "typed-scalar":
+            return _decode({**value, "$type": "array", "shape": [1]})[0]
+        if kind in ("bool", "str", "list", "array", "text-array"):
+            return _decode(value)
+        raise ValueError(f"unexpected envelope {kind!r}")
+
+    try:
+        if not isinstance(text, str) or len(text) > _MAX_RECORD_BYTES:
+            raise ValueError("not a string within the record ceiling")
+        record = decode(json.loads(text, object_pairs_hook=_no_duplicates))
+        if not isinstance(record, dict):
+            raise ValueError("not a record")
+        _check_record(record)
+        if _record_text(record) != text:
+            raise ValueError("not in canonical form")
+    except Exception as exc:
+        reason = exc.reason if isinstance(exc, NativePreservationRefusal) else exc
+        raise NativePreservationRefusal(
+            "payload-record",
+            f"invalid record payload: {reason}",
+            table=table_id,
+            column=column,
+            row=row,
+            field=getattr(exc, "field", None),
+        ) from exc
+    return record
+
+
+def _record_values(tab: Any, name: str, start: int, count: int, table_id: str) -> np.ndarray:
+    """Canonical text of record cells ``[start, start + count)``, one string per row."""
+    rows = range(start, start + count)
+    with tempfile.TemporaryDirectory(prefix="msutils-record-") as scratch:
+        cells = Path(scratch) / "cells"
+        with _tables.closing_table(tab.selectrows(list(rows))) as selection:
+            # Without a header file the header lines would precede the cells.
+            selection.toascii(str(cells), headerfile=f"{cells}.header", columnnames=[name])
+        text = _RecordText(cells.read_bytes())
+    values = np.empty(count, dtype=object)
+    for offset, row in enumerate(rows):
+        try:
+            try:
+                cell = tab.getcell(name, row)
+            except (RuntimeError, TypeError, ValueError) as exc:
+                raise NativePreservationRefusal(
+                    "record-read", f"python-casacore cannot read the record: {exc}", field=()
+                ) from exc
+            if not isinstance(cell, dict):
+                raise NativePreservationRefusal(
+                    "record-read", f"{type(cell).__name__} in a record column", field=()
+                )
+            _check_record(cell)
+            text.literal(b"{", ())
+            values[offset] = _record_text(_typed_record(cell, text))
+            text.literal(b"}\n", ())
+            if row == rows[-1] and text.position != len(text.data):
+                raise text.refusal(())
+        except NativePreservationRefusal as exc:
+            raise NativePreservationRefusal(
+                exc.code, exc.reason, table=table_id, column=name, row=row, field=exc.field
+            ) from exc
+    return values
+
+
+def _record_difference(actual: Any, expected: Any, path: tuple[str, ...] = ()) -> tuple[str, ...]:
+    """Path of the first field at which two decoded canonical record texts differ."""
+    if actual["$type"] != "dict" or expected["$type"] != "dict":
+        return path
+    for left, right in zip_longest(actual["items"], expected["items"]):
+        if left == right:
+            continue
+        if left is None or right is None or left[0] != right[0]:
+            return (*path, (right or left)[0])
+        if {"shape", "array"} <= {name for name, _ in expected["items"]}:
+            return path  # a string array, whose parts are not fields
+        return _record_difference(left[1], right[1], (*path, right[0]))
+    return path
+
+
+# --------------------------------------------------------------------------
+# Types of scalar keywords
+
+_KEYWORDS_HEADING = b"Keywords of main table \n----------------------\n"
+_SCALAR_NAMES = {dtype: kind for kind, dtype in _RECORD_TYPES.items()}
+
+
+def _is_reference(value: Any) -> bool:
+    return isinstance(value, str) and value.startswith("Table: ")
+
+
+def _scalar_types(typed: dict[str, Any]) -> dict[str, Any]:
+    """casacore type of every numeric scalar in a typed record, nested as the record is."""
+    types: dict[str, Any] = {}
+    for name, item in typed.items():
+        if isinstance(item, np.generic):
+            types[name] = _SCALAR_NAMES[item.dtype.name]
+        elif isinstance(item, dict) and (nested := _scalar_types(item)):
+            types[name] = nested
+    return types
+
+
+def _with_types(record: dict[str, Any], types: Any) -> dict[str, Any]:
+    """``record`` with each numeric scalar as the type ``types`` gives; the two must agree."""
+    if not isinstance(types, dict) or set(types) - set(record):
+        raise ValueError("types do not match the keywords")
+    typed = {}
+    for name, item in record.items():
+        kind = types.get(name)
+        if type(item) in (int, float, complex):
+            value = _narrow(item, kind) if isinstance(kind, str) else None
+            if value is None:
+                raise ValueError(f"{name!r} cannot be {kind!r}")
+            typed[name] = value
+        elif isinstance(item, dict) and not _is_string_array(item):
+            typed[name] = _with_types(item, types.get(name, {}))
+        elif name in types:
+            raise ValueError(f"{name!r} is not a numeric scalar")
+        else:
+            typed[name] = item
+    return typed
+
+
+def _has_numbers(record: dict[str, Any]) -> bool:
+    return any(
+        _has_numbers(item) if isinstance(item, dict) else type(item) in (int, float, complex)
+        for item in record.values()
+        if not _is_string_array(item)
+    )
+
+
+def _keyword_types(tab: Any, table_id: str) -> dict[str, Any]:
+    """casacore types of the numeric scalar keywords of a table and its columns.
+
+    python-casacore reads them as ``int``, ``float`` or ``complex``, whose
+    default on writing is the widest type. ``SHOW TABLE`` prints the stored
+    one. References are not keywords here.
+    """
+    keywords = tab.getkeywords()
+    columns = {name: tab.getcolkeywords(name) for name in tab.colnames()}
+    columns = {name: record for name, record in columns.items() if record}
+    if not _has_numbers(keywords) and not any(map(_has_numbers, columns.values())):
+        return {"table": {}, "columns": {}}
+
+    def parse(text: _RecordText) -> dict[str, Any]:
+        types: dict[str, Any] = {"table": {}, "columns": {}}
+        if keywords:
+            text.literal(b"  Table Keywords\n", ())
+        ordinary = {}
+        for name, value in keywords.items():
+            if _is_reference(value):
+                text.literal(f"    {name}: Table ".encode(), (name,))
+                text.match(_REST_OF_LINE, (name,))
+            else:
+                ordinary |= _typed_record({name: value}, text, b"    ")
+        types["table"] = _scalar_types(ordinary)
+        if keywords:
+            text.literal(b"\n", ())
+        for column, record in columns.items():
+            text.literal(f"  Column {column}\n".encode(), (column,))
+            try:
+                found = _scalar_types(_typed_record(record, text, b"    "))
+            except NativePreservationRefusal as exc:
+                raise NativePreservationRefusal(
+                    exc.code, exc.reason, column=column, field=exc.field
+                ) from exc
+            if found:
+                types["columns"][column] = found
+            text.literal(b"\n", (column,))
+        if text.position != len(text.data):
+            raise text.refusal(())
+        return types
+
+    shown = "\n".join(taql("SHOW TABLE $1 key", tables=[tab])).encode()
+    # The table's own type and readme are printed first and may hold anything,
+    # so a heading counts only if all that follows it is exactly the keywords.
+    parsed, refusals = [], []
+    start = shown.find(_KEYWORDS_HEADING)
+    while start >= 0:
+        text = _RecordText(shown)
+        text.position = start + len(_KEYWORDS_HEADING)
+        try:
+            parsed.append(parse(text))
+        except NativePreservationRefusal as exc:
+            refusals.append((text.position, exc))
+        start = shown.find(_KEYWORDS_HEADING, start + 1)
+    if len(parsed) == 1:
+        return parsed[0]
+    exc = max(refusals, key=lambda item: item[0])[1] if refusals else None
+    where = f" at {'/'.join(map(repr, exc.field))}" if exc is not None and exc.field else ""
+    raise NativePreservationRefusal(
+        "keyword-type",
+        "the types of the numeric scalar keywords cannot be read or restored"
+        + (f"{where}: {exc.reason}" if exc is not None else ""),
+        table=table_id,
+        column=exc.column if exc is not None else None,
+    ) from exc
+
+
+def _typed_keywords(
+    item: dict[str, Any], desc: dict[str, Any]
+) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
+    """Table keywords and each column's keywords, with the types the bundle records.
+
+    A schema v2 bundle records none, and its scalars are returned as read.
+    """
+    table_keywords = {name: _decode(value) for name, value in item["keywords"].items()}
+    columns = {
+        col["name"]: keywords
+        for col in item["columns"]
+        if (keywords := desc[col["name"]].get("keywords"))
+    }
+    if "keyword_types" not in item:
+        return table_keywords, columns
+    column = None
+    try:
+        types = item["keyword_types"]
+        if not isinstance(types, dict) or set(types) != {"table", "columns"}:
+            raise ValueError("invalid fields")
+        table_keywords = _with_types(table_keywords, types["table"])
+        if not isinstance(types["columns"], dict) or set(types["columns"]) - set(columns):
+            raise ValueError("types do not match the columns")
+        for column, keywords in columns.items():
+            columns[column] = _with_types(keywords, types["columns"].get(column, {}))
+    except (TypeError, ValueError, AttributeError) as exc:
+        raise NativePreservationRefusal(
+            "bundle-keyword-types", str(exc), table=item["id"], column=column
+        ) from exc
+    return table_keywords, columns
+
+
+def _untyped_keywords(item: dict[str, Any]) -> list[str]:
+    """Numeric scalar keywords whose type the bundle does not record (schema v2)."""
+    if "keyword_types" in item:
+        return []
+    keywords, columns = _typed_keywords(item, _decode(item["descriptor"]))
+    return [
+        "/".join((*where, name))
+        for where, record in [
+            ((item["id"],), keywords),
+            *(((item["id"], column), record) for column, record in columns.items()),
+        ]
+        for name, value in record.items()
+        if _has_numbers({name: value})
+    ]
 
 
 SemanticFilters = Literal["packbits", "delta", "packbits-delta"]
@@ -932,8 +1487,10 @@ def _capture_table(
         components.extend(f"table/{table_id}/reference/{name}" for name in meta["references"])
         components.extend(f"table/{table_id}/column/{name}" for name in names)
         if sink is not None:
+            # The native ID does not cover these, so identity alone skips them.
+            meta["keyword_types"] = _keyword_types(tab, table_id)
             sink.table(table_id)
-        defined = _definedness(tab, names)
+        defined = _definedness(tab, types)
         columns = []
         for name in names:
             tag, present = types[name], defined[name]
@@ -958,12 +1515,13 @@ def _capture_table(
             else:
                 rows = _chunk_rows(tag, shape, nrows, block_rows, table_id, name)
             full = (nrows, *shape)
-            hasher = _ArrayHasher(tag, full, pool=pool)
-            array = sink.column(table_id, name, tag, full, rows) if sink is not None else None
+            stored = _payload_tag(tag)
+            hasher = _ArrayHasher(stored, full, pool=pool)
+            array = sink.column(table_id, name, stored, full, rows) if sink is not None else None
             for start in range(0, nrows, rows):
                 count = min(rows, nrows - start)
                 values = _column_values(tab, name, tag, shape, start, count, table_id)
-                if array is not None and tag == "string":
+                if array is not None and stored == "string":
                     size = sum(len(item.encode("utf-8")) for item in values.reshape(-1))
                     if size > _MAX_CHUNK_BYTES:
                         raise NativePreservationRefusal(
@@ -1046,10 +1604,11 @@ def _check_payload_structure(tree: _Group, tables: list[dict[str, Any]]) -> None
             node = group.children[name]
             if not isinstance(node, _Array):
                 raise refuse("column node must be an array", item["id"], name)
-            if node.tag != col["dtype"] or list(node.shape) != [item["rows"], *col["shape"]]:
+            tag = _payload_tag(col["dtype"])
+            if node.tag != tag or list(node.shape) != [item["rows"], *col["shape"]]:
                 raise refuse(
                     f"array is {node.tag}{list(node.shape)}, manifest has "
-                    f"{col['dtype']}{[item['rows'], *col['shape']]}",
+                    f"{tag}{[item['rows'], *col['shape']]}",
                     item["id"],
                     name,
                 )
@@ -1076,8 +1635,8 @@ def native_logical_id(ms: str | os.PathLike) -> str:
     """Native logical ID of a live MSv2 under the exact-native profile.
 
     The ID is :func:`msutils.logical_id`'s algorithm applied to the
-    selected ``msutils-native-model/v1`` or ``/v2`` virtual tree of the MS:
-    one group per table in MAIN's referenced closure, whose attributes are
+    selected ``msutils-native-model/v1``, ``/v2`` or ``/v3`` virtual tree of
+    the MS: one group per table in MAIN's referenced closure, whose attributes are
     the canonical native metadata (rows, descriptor, info, storage managers,
     keywords, references and column records), and one array per defined
     column. V1 is retained for previously supported content and excludes
@@ -1085,9 +1644,11 @@ def native_logical_id(ms: str | os.PathLike) -> str:
     first-axis-empty keywords, defined zero-length cells and tiled managers
     select v2, which retains declared manager settings but excludes
     regenerated physical tile/index details and manager sequence numbers.
-    The ID equals the
-    ``native_logical_id`` a preservation bundle captured from this MS
-    records, and that of an MS faithfully restored from such a bundle.
+    A record column selects v3, which is v2 plus the typed contents of every
+    record: field names and order, scalar types, array dtypes and shapes, and
+    exact values. The ID equals the ``native_logical_id`` a preservation
+    bundle captured from this MS records, and that of an MS faithfully
+    restored from such a bundle.
 
     Needs only the base install. Content outside the exact-native profile is
     refused exactly as :func:`~msutils.capture_native_preservation` refuses
@@ -1095,7 +1656,8 @@ def native_logical_id(ms: str | os.PathLike) -> str:
 
     Cost: read locks are held on the closure while its complete file content
     is hashed twice (before and after, to detect concurrent writers) and
-    every defined cell is read once.
+    every defined cell is read once. A record column also writes casacore's
+    printed form of up to 32 rows at a time to a private temporary file.
     """
     source = Path(ms).resolve(strict=True)
     if not source.is_dir():
@@ -1121,7 +1683,8 @@ def capture_native_preservation(
 
     The bundle is a new directory; neither source is changed.  A refusal
     leaves no bundle.  Every supported native component has one preservation
-    entry, including empty subtables and all-undefined columns.
+    entry, including empty subtables and all-undefined columns.  Files that no
+    table references are not preserved; the manifest and a warning name them.
     """
     if semantic_filters is not None and (
         not isinstance(semantic_filters, str)
@@ -1197,6 +1760,7 @@ def capture_native_preservation(
                     for component in sorted(components)
                 ],
                 "created_by": _created_by(),
+                "not_preserved": _not_preserved(predecessor, paths),
             }
             manifest_bytes = _json_bytes(manifest) + b"\n"
             if len(manifest_bytes) > _MAX_MANIFEST_BYTES:
@@ -1208,6 +1772,12 @@ def capture_native_preservation(
         except BaseException:
             shutil.rmtree(stage, ignore_errors=True)
             raise
+    _warn_not_preserved(
+        manifest["not_preserved"],
+        "%s holds files that none of its tables reference (%.1f MB). They are not in the bundle, "
+        "and a restored MS will lack them: %s",
+        source,
+    )
     return destination
 
 
@@ -1230,6 +1800,8 @@ class ReconstructionPlan:
     column_digests: Mapping[tuple[str, str], str]
     profile: str = PROFILE
     native_model: str = NATIVE_MODEL
+    #: Source files the bundle does not hold; empty for schema v2, which did not record them.
+    not_preserved: tuple[dict[str, Any], ...] = ()
 
 
 def plan_reconstruction(msv4: str | os.PathLike, bundle: str | os.PathLike) -> ReconstructionPlan:
@@ -1249,14 +1821,15 @@ def verify_native_preservation(
 ) -> NativePreservationIds:
     """Verify a bundle against its MSv4 tree and return the IDs it binds.
 
-    Performs every check reconstruction planning performs -- bundle
-    structure and version, the payload's reading policy and structure, every
-    payload column digest, and the recomputed payload, native and MSv4
-    logical IDs -- without writing anything. Refusals are
-    :class:`NativePreservationRefusal`. A string payload chunk's decoded size
-    cannot be bounded in advance, so an untrusted bundle can exhaust memory
-    rather than refuse. Cost: one full read of the payload
-    and one of the MSv4 tree.
+    Performs every check reconstruction planning performs, in its order --
+    bundle version and structure, the MSv4 tree's logical ID, the payload's
+    reading policy and structure, every payload column digest, the recomputed
+    payload and native logical IDs, and every payload record -- without
+    writing anything. Refusals are :class:`NativePreservationRefusal`. A
+    string payload chunk's decoded size cannot be bounded in advance, so an
+    untrusted bundle can exhaust memory rather than refuse. Cost: one full
+    read of the payload, a second of its record columns, and one of the MSv4
+    tree.
     """
     plan = plan_reconstruction(msv4, bundle)
     return NativePreservationIds(
@@ -1281,14 +1854,16 @@ def _v1_refusal() -> NativePreservationRefusal:
 def _check_manifest_header(manifest: dict[str, Any], root: Path) -> None:
     if manifest.get("schema") == _SCHEMA_V1 or os.path.lexists(root / "cells"):
         raise _v1_refusal()
-    for key, wanted in (("schema", SCHEMA), ("hash", LOGICAL_HASH)):
-        if manifest.get(key) != wanted:
+    for key, wanted in (("schema", (SCHEMA, _SCHEMA_V2)), ("hash", (LOGICAL_HASH,))):
+        if manifest.get(key) not in wanted:
             raise NativePreservationRefusal(
-                "bundle-version", f"unsupported {key} {manifest.get(key)!r}; expected {wanted!r}"
+                "bundle-version",
+                f"unsupported {key} {manifest.get(key)!r}; expected {' or '.join(wanted)}",
             )
     if (manifest.get("profile"), manifest.get("native_model")) not in (
         (PROFILE, NATIVE_MODEL),
         (PROFILE_V2, NATIVE_MODEL_V2),
+        (PROFILE_V3, NATIVE_MODEL_V3),
     ):
         raise NativePreservationRefusal("bundle-version", "unsupported profile/native model pair")
     entries = sorted(os.listdir(root))
@@ -1301,10 +1876,20 @@ def _check_manifest_header(manifest: dict[str, Any], root: Path) -> None:
             "bundle-extra-entry",
             f"bundle must hold exactly manifest.json and a {_PAYLOAD} directory, found {entries}",
         )
-    if set(manifest) != _MANIFEST_KEYS:
+    keys = _MANIFEST_KEYS if manifest["schema"] == SCHEMA else _MANIFEST_KEYS - {"not_preserved"}
+    if set(manifest) != keys:
         raise NativePreservationRefusal(
-            "bundle-manifest", f"manifest keys differ: {sorted(set(manifest) ^ _MANIFEST_KEYS)}"
+            "bundle-manifest", f"manifest keys differ: {sorted(set(manifest) ^ keys)}"
         )
+    entries = manifest.get("not_preserved", [])
+    if not isinstance(entries, list) or any(
+        not isinstance(entry, dict)
+        or set(entry) != {"path", "files", "bytes"}
+        or not isinstance(entry["path"], str)
+        or any(type(entry[key]) is not int or entry[key] < 0 for key in ("files", "bytes"))
+        for entry in entries
+    ):
+        raise NativePreservationRefusal("bundle-manifest", "invalid not_preserved record")
     ids = (
         manifest["msv4"].get("logical_id") if isinstance(manifest["msv4"], dict) else None,
         manifest["payload"].get("logical_id") if isinstance(manifest["payload"], dict) else None,
@@ -1347,9 +1932,11 @@ def _check_columns(item: dict[str, Any], desc: dict[str, Any], profile: str) -> 
             raise NativePreservationRefusal(
                 "bundle-column", "invalid column fields", table=item["id"], column=col["name"]
             )
-        if col["shape"] is not None and any(
-            type(size) is not int or size < (0 if profile == PROFILE_V2 else 1)
-            for size in col["shape"]
+        # casacore has no array-of-records column.
+        smallest = 1 if profile == PROFILE else 0
+        if col["shape"] is not None and (
+            any(type(size) is not int or size < smallest for size in col["shape"])
+            or (col["dtype"] == _RECORD and col["shape"])
         ):
             raise NativePreservationRefusal(
                 "bundle-column",
@@ -1368,7 +1955,8 @@ def _check_columns(item: dict[str, Any], desc: dict[str, Any], profile: str) -> 
             )
         column_desc = desc.get(col["name"])
         value_type = column_desc.get("valueType") if isinstance(column_desc, dict) else None
-        if not isinstance(value_type, str) or _VALUE_TYPES.get(value_type) != col["dtype"]:
+        tags = {**_VALUE_TYPES, _RECORD: _RECORD}
+        if not isinstance(value_type, str) or tags.get(value_type) != col["dtype"]:
             raise NativePreservationRefusal(
                 "bundle-column",
                 f"dtype {col['dtype']!r} does not match valueType {value_type!r}",
@@ -1423,12 +2011,13 @@ def _plan_reconstruction(msv4: str | os.PathLike, bundle: str | os.PathLike) -> 
     ):
         raise NativePreservationRefusal("bundle-tables", "invalid table ids")
     expected = []
+    table_keys = _TABLE_KEYS if manifest["schema"] == SCHEMA else _TABLE_KEYS - {"keyword_types"}
     for item in tables:
         table_id = item["id"]
-        if set(item) != _TABLE_KEYS:
+        if set(item) != table_keys:
             raise NativePreservationRefusal(
                 "bundle-table",
-                f"table record keys differ: {sorted(set(item) ^ _TABLE_KEYS)}",
+                f"table record keys differ: {sorted(set(item) ^ table_keys)}",
                 table=table_id,
             )
         if (
@@ -1526,6 +2115,7 @@ def _plan_reconstruction(msv4: str | os.PathLike, bundle: str | os.PathLike) -> 
                 table=item["id"],
             )
         _check_columns(item, desc, manifest["profile"])
+        _typed_keywords(item, desc)
     if _version_for_tables(tables) != (manifest["profile"], manifest["native_model"]):
         raise NativePreservationRefusal("bundle-version", "profile does not match native content")
     # The MSv4 tree is the caller's input and the likeliest thing to have
@@ -1557,6 +2147,13 @@ def _plan_reconstruction(msv4: str | os.PathLike, bundle: str | os.PathLike) -> 
     native_id = _native_tree_id(tables, manifest["native_model"])
     if native_id != manifest["native_logical_id"]:
         raise NativePreservationRefusal("bundle-integrity", "native logical ID differs")
+    # The writer must be able to restore every record; find out before it writes.
+    zarr, store = _open_payload(payload)
+    for item in tables:
+        for col in item["columns"]:
+            if col["defined"] and col["dtype"] == _RECORD:
+                for _ in _payload_records(zarr, store, item, col):
+                    pass
     return ReconstructionPlan(
         bundle=root,
         payload=payload,
@@ -1567,6 +2164,7 @@ def _plan_reconstruction(msv4: str | os.PathLike, bundle: str | os.PathLike) -> 
         profile=manifest["profile"],
         native_model=manifest["native_model"],
         column_digests=MappingProxyType(digests),
+        not_preserved=tuple(manifest.get("not_preserved", ())),
     )
 
 
@@ -1575,6 +2173,8 @@ def _plan_reconstruction(msv4: str | os.PathLike, bundle: str | os.PathLike) -> 
 
 
 def _row_bytes(col: dict[str, Any]) -> int:
+    if col["dtype"] == _RECORD:
+        return max(1, _READ_BYTES // _RECORD_ROWS)
     itemsize = _STRING_ITEM_BYTES if col["dtype"] == "string" else _NUMPY[col["dtype"]].itemsize
     return max(1, itemsize * math.prod(col["shape"]))
 
@@ -1584,11 +2184,11 @@ def _batch_rows(columns: list[dict[str, Any]], rows: int) -> int:
     return max(1, min(rows, 65536, _READ_BYTES // sum(_row_bytes(col) for col in columns)))
 
 
-def _open_payload(plan: ReconstructionPlan) -> tuple[Any, Any]:
+def _open_payload(payload: Path) -> tuple[Any, Any]:
     import zarr
     from zarr.storage import LocalStore
 
-    return zarr, LocalStore(str(plan.payload), read_only=True)
+    return zarr, LocalStore(str(payload), read_only=True)
 
 
 def _payload_rows(zarr: Any, store: Any, table_id: str, col: dict[str, Any]):
@@ -1597,9 +2197,19 @@ def _payload_rows(zarr: Any, store: Any, table_id: str, col: dict[str, Any]):
     def read(start: int, stop: int) -> np.ndarray:
         values = np.asarray(array[start:stop])
         # arcae accepts object strings; zarr returns numpy's vlen StringDType.
-        return values.astype(object) if col["dtype"] == "string" else values
+        return values.astype(object) if _payload_tag(col["dtype"]) == "string" else values
 
     return read
+
+
+def _payload_records(
+    zarr: Any, store: Any, item: dict[str, Any], col: dict[str, Any]
+) -> Iterator[tuple[int, dict[str, Any]]]:
+    """``(row, typed record)`` for every row of a record column."""
+    read = _payload_rows(zarr, store, item["id"], col)
+    for start in range(0, item["rows"], _RECORD_ROWS):
+        for offset, text in enumerate(read(start, min(start + _RECORD_ROWS, item["rows"]))):
+            yield start + offset, _record_from_text(text, item["id"], col["name"], start + offset)
 
 
 def _creation_descriptor(item: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
@@ -1719,11 +2329,13 @@ class ArcaeWriter:
     def write(self, plan: ReconstructionPlan, destination: Path) -> None:
         from arcae.lib.arrow_tables import Table
 
-        zarr, store = _open_payload(plan)
+        zarr, store = _open_payload(plan.payload)
         for item in plan.tables:
             table_id = item["id"]
             path = destination if table_id == "MAIN" else destination / table_id
             desc, temporary = _creation_descriptor(item)
+            for name, keywords in _typed_keywords(item, desc)[1].items():
+                desc[name]["keywords"] = keywords
             managers = _decode(item["managers"])
             with table(
                 str(path),
@@ -1751,11 +2363,20 @@ class ArcaeWriter:
                     if isinstance(readme, str) and readme.endswith("\n"):
                         write_info["readme"] = readme[:-1]
                     tab.putinfo(write_info)
-                for name, encoded in item["keywords"].items():
-                    tab.putkeyword(name, _decode(encoded))
+                keywords, _ = _typed_keywords(item, _decode(item["descriptor"]))
+                for name, value in keywords.items():
+                    tab.putkeyword(name, value)
                 for name, target in item["references"].items():
                     tab.putkeyword(name, f"Table: {destination / target}")
             columns = [col for col in item["columns"] if col["defined"]]
+            records = [col for col in columns if col["dtype"] == _RECORD]
+            if records:
+                # arcae 0.5.9 cannot write record cells.
+                with table(str(path), readonly=False, ack=False) as target:
+                    for col in records:
+                        for row, record in _payload_records(zarr, store, item, col):
+                            target.putcell(col["name"], row, record)
+                columns = [col for col in columns if col["dtype"] != _RECORD]
             if not columns:
                 continue
             readers = {col["name"]: _payload_rows(zarr, store, table_id, col) for col in columns}
@@ -1817,10 +2438,15 @@ def _verify_column(
             return _column_values(tab, name, tag, shape, start, count, table_id)
         except NativePreservationRefusal as exc:
             raise NativePreservationRefusal(
-                "verify-cell", exc.reason, table=table_id, column=name, row=exc.row
+                "verify-cell",
+                exc.reason,
+                table=table_id,
+                column=name,
+                row=exc.row,
+                field=exc.field,
             ) from exc
 
-    hasher = _ArrayHasher(tag, (rows, *shape), pool=pool)
+    hasher = _ArrayHasher(_payload_tag(tag), (rows, *shape), pool=pool)
     for start in range(0, rows, batch):
         hasher.update(target(start, min(batch, rows - start)))
     digest = hasher.hexdigest()
@@ -1829,9 +2455,9 @@ def _verify_column(
         return digest
     # Name the failure: first whether the payload itself moved after planning,
     # then the first target row that differs from it.
-    zarr, store = _open_payload(plan)
+    zarr, store = _open_payload(plan.payload)
     payload = _payload_rows(zarr, store, table_id, col)
-    check = _ArrayHasher(tag, (rows, *shape), pool=pool)
+    check = _ArrayHasher(_payload_tag(tag), (rows, *shape), pool=pool)
     for start in range(0, rows, batch):
         check.update(payload(start, min(start + batch, rows)))
     if check.hexdigest() != planned:
@@ -1845,13 +2471,25 @@ def _verify_column(
         count = min(batch, rows - start)
         actual, expected = target(start, count), payload(start, start + count)
         for offset in range(count):
-            if not _same_cell(actual[offset], expected[offset]):
+            # A one-row slice: indexing a scalar string column yields a bare str.
+            if not _same_cell(actual[offset : offset + 1], expected[offset : offset + 1]):
+                field = None
+                reason = (
+                    f"native bytes differ: source={expected[offset]!r}, target={actual[offset]!r}"
+                )
+                if tag == _RECORD:
+                    # A whole record is no message; name the field instead.
+                    reason = "native record differs"
+                    field = _record_difference(
+                        json.loads(actual[offset]), json.loads(expected[offset])
+                    )
                 raise NativePreservationRefusal(
                     "verify-cell",
-                    f"native bytes differ: source={expected[offset]!r}, target={actual[offset]!r}",
+                    reason,
                     table=table_id,
                     column=name,
                     row=start + offset,
+                    field=field,
                 )
     raise NativePreservationRefusal(  # pragma: no cover - digests differ, cells equal
         "verify-cell", "column digest differs", table=table_id, column=name
@@ -1882,13 +2520,21 @@ def _verify_target(plan: ReconstructionPlan, destination: Path) -> None:
                     raise NativePreservationRefusal(
                         "verify-keywords", "keywords or references differ", table=table_id
                     )
+                if (
+                    "keyword_types" in item
+                    and _keyword_types(tab, table_id) != (item["keyword_types"])
+                ):
+                    raise NativePreservationRefusal(
+                        "verify-keyword-types", "types of scalar keywords differ", table=table_id
+                    )
                 # Rebuilt from the target itself (its descriptor, ISDEFINED and
                 # the digests below) with capture's own metadata extraction,
                 # as a final guard against the structural checks above and
                 # the native model drifting apart.
                 meta = _table_metadata(tab, path, table_id, destination)
-                names, types = meta.pop("names"), meta.pop("types")
-                defined = _definedness(tab, names)
+                types = meta.pop("types")
+                del meta["names"]
+                defined = _definedness(tab, types)
                 columns = []
                 for col in item["columns"]:
                     name, present = col["name"], defined[col["name"]]
@@ -1960,6 +2606,21 @@ def materialize_exact_native(
         raise NativePreservationRefusal(
             "native-id-mismatch",
             f"bundle restores {plan.native_logical_id}, expected {expected_native_logical_id}",
+        )
+    _warn_not_preserved(
+        plan.not_preserved,
+        "The MS captured in %s held files that none of its tables reference (%.1f MB). The bundle "
+        "does not hold them, so the restored MS lacks them: %s",
+        preservation,
+    )
+    untyped = [name for item in plan.tables for name in _untyped_keywords(item)]
+    if untyped:
+        LOGGER.warning(
+            "%s does not record the types of scalar keywords, so these are restored with "
+            "casacore's widest type, such as Double for Float: %s. Recapture the bundle from its "
+            "source MS to keep them.",
+            preservation,
+            ", ".join(untyped),
         )
     writer = ArcaeWriter() if writer is None else writer
     destination.parent.mkdir(parents=True, exist_ok=True)

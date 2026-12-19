@@ -106,6 +106,16 @@ demonstrate it.
        list refuses. Arcae's JSON descriptors cannot carry an empty array:
        ``ms_descriptor`` omits it and table creation refuses one, so
        python-casacore writes these keywords.
+   * - Scalar keyword types
+     - supported in bundle schema v3
+     - Numeric scalar keywords of tables and columns, also inside records, keep
+       their casacore type, such as ``Float`` for ``MS_VERSION``. See `Types of
+       scalar keywords`_.
+   * - Record-valued columns
+     - supported in exact-native profile v3
+     - Scalar record columns such as ``SOURCE.SOURCE_MODEL`` keep their nested
+       fields and scalar types. Arcae 0.5.9 cannot read or write record
+       cells, so casacore writes them.
    * - Relocating a staged MS with linked optional subtables
      - supported
      - After a parent-directory rename, the optional-subtable keyword resolves
@@ -164,6 +174,9 @@ own casacore type:
    * - ``string``
      - ``string`` (``vlen-utf8``)
      - variable length, including embedded NULs
+   * - ``record``
+     - ``string`` (``vlen-utf8``)
+     - canonical typed text, one string per row; see `Record columns`_
    * - anything else
      - --
      - refused before any cell is read (``column-type``)
@@ -173,11 +186,107 @@ rows is an empty group. Payload arrays carry no attributes or dimension
 names -- the manifest is the only authority for metadata. ``block_rows`` is
 now just the payload's chunking: ``None`` (the default) sizes chunks to about
 64 MiB decoded (4096 rows for strings), and a chunk above 2 GiB decoded is
-refused with ``chunk-size``. Capture reads cells in row ranges with
+refused with ``chunk-size``. A chunk of records holds at most 32 rows, whatever
+``block_rows`` says. Capture reads cells in row ranges with
 ``getcol``, finds definedness with one TaQL ``ISDEFINED`` query per table,
 checks shape uniformity with ``getcolshapestring``, and reads the staged
 payload back and compares its digests with those streamed from casacore
 before it publishes anything (``payload-readback``).
+
+Record columns
+~~~~~~~~~~~~~~
+
+A record column holds a nested set of named fields in each row. CASA stores a
+calibrator's component list this way, in ``SOURCE.SOURCE_MODEL``. The payload
+holds one string per row: JSON that lists the fields in casacore's order, each
+in a typed envelope. The native logical ID is computed from the same strings.
+
+These are preserved, and a change to any of them changes the ID: field names
+(including case) and field order, nesting, the casacore type of every scalar
+(``Bool``, ``Short``, ``Int``, ``uInt``, ``Int64``, ``Float``, ``Double``,
+``Complex``, ``DComplex`` or ``String``), the dtype and shape of every array,
+and every value bit for bit.
+
+There is one exception. python-casacore turns a signalling NaN in a ``Float``
+or ``Complex`` scalar into the quiet NaN with the same sign and payload as it
+reads the record, so capture cannot see the difference: both give the same ID,
+and the quiet one is restored. Arrays and the wider scalars keep signalling
+NaNs exactly.
+
+python-casacore reads every integer in a record as ``int`` and every ``Float``
+as ``float``, and would write them back as ``Int64`` and ``Double``. The stored
+types come instead from casacore's printed form of the record
+(``table.toascii``), which capture checks field by field against the values it
+read. If the two disagree anywhere, capture refuses with ``record-type``.
+
+**casacore reports every record cell as defined.** A cell that was never
+written reads as the empty record ``{}`` (under IncrementalStMan, as the
+previous row's record), so it cannot be told apart from a written one: both
+give the same ID and restore to the same content. A record column is undefined
+only in a table without rows.
+
+Some records refuse because python-casacore cannot write them back unchanged
+or their types cannot be read reliably:
+
+* a ``uChar`` scalar or array, or any type not listed above;
+* a record with fields named both ``shape`` and ``array``, which
+  python-casacore takes for a string array;
+* a NUL in a field name or string, text that is not UTF-8, or a line feed
+  inside an element of a string array (one in an ordinary string is fine);
+* records nested more than 32 deep, or an array of more than eight dimensions;
+* a record whose canonical text is above 64 MiB (``record-size``). Numeric and
+  boolean arrays are stored in that text as base64, which is a third larger
+  than the data, so the effective limit is about 48 MiB of array data in one
+  record, counting all its arrays together.
+
+The refusal names the table, column and row. When one nested field is at fault
+it also gives that field's path, in both the message and
+``NativePreservationRefusal.field``::
+
+    record-value at SOURCE/SOURCE_MODEL/1 field 'cl_0'/'names': string array
+    element holds '\n', which cannot be preserved
+
+When the record as a whole is at fault, no field is named and ``field`` is
+``()``. That includes a record whose text is too large, even if a single array
+makes it so; only an array that is above 64 MiB by itself is refused by name.
+
+Types of scalar keywords
+~~~~~~~~~~~~~~~~~~~~~~~~
+
+python-casacore reads a keyword that holds one number as ``int``, ``float`` or
+``complex``, and writes those as ``Int64``, ``Double`` and ``DComplex``. msutils
+3.2.0 and earlier restored keywords that way, so ``MS_VERSION``, normally a
+``Float``, came back as ``Double``.
+
+Capture now takes the stored type of each from casacore's ``SHOW TABLE``, checks
+it against the value, and records it in the table's ``keyword_types``. Restoring
+writes that type, and verification reads it back (``verify-keyword-types``). A
+type that cannot be read or written back, such as ``uChar``, refuses capture
+with ``keyword-type``. Planning refuses recorded types that do not fit the
+keyword values (``bundle-keyword-types``).
+
+**No logical ID covers these types.** Two Measurement Sets that differ only in
+the type of a scalar keyword have the same native logical ID. Covering them
+would have changed the ID of practically every Measurement Set. For the same
+reason, an ID held independently does not detect a bundle whose recorded types
+were edited to others that fit the values.
+
+A schema-v2 bundle has no such record. It still restores, with the widest type
+as before, and a logged warning names the keywords affected. Recapture it from
+the source MS to keep their types.
+
+Files no table references
+~~~~~~~~~~~~~~~~~~~~~~~~~
+
+A bundle holds MAIN and the subtables its keywords reference. An MS directory
+can hold more: CASA, for example, leaves ionosphere images there
+(``.IGS_TEC.im``). Such files are not part of the MS as casacore reads it. They
+are not captured, and no logical ID covers them.
+
+Capture lists them under ``not_preserved`` in the manifest, each with its path,
+number of files and size, and logs a warning. Restoring logs it again, because
+the new MS will lack them. Copy them separately if you need them. A schema-v2
+bundle has no such list, so nothing is reported for it.
 
 Binding by logical identity
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -205,19 +314,22 @@ keep their ``msutils-native-model/v1`` IDs and existing schema-v2 bundles
 remain readable. Sources with newly supported first-axis-empty keyword arrays
 (the shape returned by ``getdesc()`` starts with zero), uniformly defined
 zero-length cells, or TiledColumn/TiledShape managers use
-``fixed-shape-defined-or-empty/v2`` and ``msutils-native-model/v2``. The
+``fixed-shape-defined-or-empty/v2`` and ``msutils-native-model/v2``. Any source
+with a record column uses ``fixed-shape-defined-or-empty/v3`` and
+``msutils-native-model/v3``; v3 compares storage managers as v2 does, and a
+source without a record column never selects it. The
 manifest pairs the versions, and planning rejects a mismatched pair or one
 inconsistent with the content. ``NativePreservationIds`` and
 ``ReconstructionPlan`` expose both versions.
 An empty array of shape ``(2, 0)`` was already accepted by v1 and keeps its
 v1 ID; the new profile does not reclassify previously accepted sources.
 
-Model v2 retains manager type, name, column bindings and declared settings,
-including ``DEFAULTTILESHAPE``. It excludes regenerated physical bookkeeping:
+Models v2 and v3 retain manager type, name, column bindings and declared
+settings, including ``DEFAULTTILESHAPE``. They exclude regenerated physical bookkeeping:
 outer manager ``SEQNR``, Standard ``IndexLength``, tiled ``HYPERCUBES`` and
 nested ``SEQNR``, and TiledShape ``IndexSize``. The bundle keeps the raw source
 manager record for creation and provenance. Casacore may rebuild actual tile
-shapes or renumber managers, so the v2 ID covers logical native content and
+shapes or renumber managers, so these IDs cover logical native content and
 declared manager settings rather than byte-identical physical layout. Unknown
 manager types or fields refuse.
 
@@ -234,21 +346,30 @@ no hypercolumn definitions are discarded or excluded from hashing.
 Because the bindings are logical, **either tree may be rechunked,
 recompressed, resharded or re-encoded losslessly** (any layout the reading
 policy admits) and the pair stays valid. Changing one value, attribute,
-keyword or structural detail changes an ID and refuses.
+keyword or structural detail changes an ID and refuses, except the type of a
+scalar keyword (see above).
 
-Planning and restoring recompute everything, cheapest checks first: the
-bundle root and manifest; the version; the two permitted root entries; the
-manifest structure; the payload's reading policy and exact structure
-(``payload-structure``); every payload column digest (``payload-changed``)
-and the payload and native IDs (``bundle-integrity``); and finally the MSv4
-tree's ID (``zarr-changed``, or ``zarr-empty`` for a tree without arrays).
+Planning and restoring recompute everything, in this order:
+
+1. the bundle root and manifest file, the version, the two permitted root
+   entries and the manifest structure, none of which read either tree's values;
+2. the MSv4 tree's reading policy and ID (``zarr-changed``, or ``zarr-empty``
+   for a tree without arrays), before the payload because the MSv4 tree is the
+   likelier of the two to have changed since capture;
+3. the payload's reading policy and exact structure (``payload-structure``);
+4. every payload column digest (``payload-changed``), then the payload and
+   native IDs (``bundle-integrity``);
+5. that every payload record decodes to one the writer can restore
+   (``payload-record``).
+
 :func:`~msutils.verify_native_preservation` runs exactly these checks without
 writing anything and returns the three IDs.
 
 Verification then compares the target's cells with the digests *planned*
 from the payload, not with a fresh read of it, so a payload modified between
 planning and writing is refused (``verify-payload-changed``), and a differing
-cell is named by table, column and row (``verify-cell``). The target's own
+cell is named by table, column and row (``verify-cell``), and for a record by
+the first differing field as well. The target's own
 native logical ID must equal the bundle's (``verify-native-id``), a final
 guard against the structural checks and the native model drifting apart.
 
@@ -258,11 +379,15 @@ New and renamed refusal codes: ``bundle-version``, ``bundle-extra-entry``,
 ``verify-payload-changed``, ``verify-native-id``, and every ``zarr-*`` code
 of the reading policy, prefixed ``msv4:`` or ``payload:`` in the reason.
 ``zarr-changed`` now means the MSv4 tree's *logical* content changed.
+Record columns add ``record-read``, ``record-type``, ``record-value``,
+``record-size`` and ``payload-record``. Scalar keyword types add
+``keyword-type``, ``bundle-keyword-types`` and ``verify-keyword-types``.
 
 Cost
 ~~~~
 
-Planning reads the whole payload once and the whole MSv4 tree once. The
+Planning reads the whole payload once, its record columns a second time to
+decode them, and the whole MSv4 tree once. The
 writer reads the payload again. On success, verification reads the target
 once. Only when a column's digest mismatches does it read more: it re-reads
 that column of the payload to tell a payload changed after planning from a
@@ -271,6 +396,13 @@ again to name the first differing row. Capture and
 :func:`~msutils.native_logical_id` hold read locks while hashing every file
 of the source MS twice (before and after, to detect concurrent writers) and
 reading every defined cell once.
+
+A record column is read one row at a time, for definedness and again for
+content, and casacore's printed form of up to 32 rows at a time goes through a
+private temporary file. Capture, verification and
+:func:`~msutils.native_logical_id` therefore need a writable temporary
+directory (``TMPDIR``) when an MS has one. This is negligible for a subtable
+and slow for a record column in a very large table.
 
 Binding to an independently held ID
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -298,15 +430,21 @@ expand into a very large amount of memory. The ceilings on elements per
 chunk and on chunk file size do not bound the decoded size of the strings
 themselves. See :doc:`logical_identity`.
 
-Version 1 bundles
-~~~~~~~~~~~~~~~~~
+Bundle versions
+~~~~~~~~~~~~~~~
+
+Capture writes schema ``msutils-native-preservation/v3``. Schema v2, written by
+msutils 3.1.0 and 3.2.0, lacks the types of scalar keywords and the list of
+files not preserved, and is still read.
+Those releases refuse a v3 bundle with ``bundle-version``.
 
 Bundles written by pre-release ``main`` (schema
 ``msutils-native-preservation/v1``: per-block ``.npy`` files bound by a byte
 ledger of the Zarr files) are refused with ``bundle-version``; recapture them
 from the source MS. Schema v1 was never part of a release. The public
-fidelity name remains ``exact-native-v1``. Schema-v2 manifests record either
-the v1 or v2 profile/model pair described above.
+fidelity name remains ``exact-native-v1``. The bundle schema is versioned
+separately from the profile/model pair described above, and the two numbers are
+unrelated.
 
 Both trees must be Zarr v3. :func:`~msutils.to_msv4` (xradio 1.2) and
 xarray-ms exports write Zarr v3 on the supported stack; a Zarr v2 MSv4 tree is
@@ -323,8 +461,8 @@ create generic tables and set keywords, but its JSON transport drops the type
 of an empty keyword array, and it has no table-info setter. Those handles close
 before each table is reopened by arcae with one instance and a cache size of
 one. Writes select explicit native row indices, process columns serially,
-and use bounded row batches. Casacore writes defined zero-element cells,
-which arcae cannot write. Undefined columns remain unwritten. There is
+and use bounded row batches. Casacore writes defined zero-element cells and
+record cells, which arcae cannot write. Undefined columns remain unwritten. There is
 no writer fallback; an untested arcae version refuses with ``arcae-version``.
 
 Capture and mandatory independent read-back verification use python-casacore,
