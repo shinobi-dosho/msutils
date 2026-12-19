@@ -18,6 +18,7 @@ import pytest
 from casacore.tables import (
     makearrcoldesc,
     makescacoldesc,
+    maketabdesc,
     table,
     tabledefinehypercolumn,
 )
@@ -40,6 +41,7 @@ from msutils._native_preservation import (
 )
 from msutils.cli import cli
 from msutils.convert import to_msv2
+from msutils.logical import _ArrayHasher
 
 
 @pytest.fixture
@@ -72,6 +74,13 @@ def test_manager_identity_excludes_only_standard_stman_index_length():
         }
     }
     assert _manager_identity(source) == _manager_identity(reconstructed)
+    for manager in (source["*1"], reconstructed["*1"]):
+        manager["SEQNR"] = 0
+    reconstructed["*1"]["SEQNR"] = 1
+    assert _manager_identity(source) != _manager_identity(reconstructed)
+    for model in (native.NATIVE_MODEL_V2, native.NATIVE_MODEL_V3):
+        assert _manager_identity(source, model) == _manager_identity(reconstructed, model)
+    reconstructed["*1"]["SEQNR"] = 0
     reconstructed["*1"]["SPEC"]["BUCKETSIZE"] = 8192
     assert _manager_identity(source) != _manager_identity(reconstructed)
     assert source["*1"]["SPEC"]["IndexLength"] == 394
@@ -513,6 +522,9 @@ def test_v2_bundle_rejects_mismatched_profile_and_model(zarr_lib, tmp_path):
         (native.PROFILE, native.NATIVE_MODEL_V2),
         (native.PROFILE_V2, native.NATIVE_MODEL),
         (native.PROFILE, native.NATIVE_MODEL),
+        (native.PROFILE_V2, native.NATIVE_MODEL_V3),
+        (native.PROFILE_V3, native.NATIVE_MODEL_V2),
+        (native.PROFILE_V3, native.NATIVE_MODEL_V3),
     ):
         changed = dict(manifest, profile=profile, native_model=model)
         _write_manifest(bundle, changed)
@@ -1740,3 +1752,745 @@ def test_orphan_hypercolumn_cleanup_mismatch_never_publishes(
     assert seen == [0]
     assert not target.exists()
     assert not list(tmp_path.glob(".target.ms.*"))
+
+
+# --------------------------------------------------------------------------
+# Record columns (issue #79: SOURCE.SOURCE_MODEL holds a CASA component list)
+
+
+def _component_list(nchan=466):
+    """A component list shaped like the one CASA's setjy stores for 3C48."""
+    channel = np.arange(nchan, dtype=np.float64)
+    return {
+        "cl_0": {
+            "container": {
+                "component0": {
+                    "flux": {"value": np.array([16.5, 0.0, -0.0, np.nan]), "unit": "Jy"},
+                    "label": "",
+                    "optParallacticAngle": np.float32(0.1),
+                    "shape": {
+                        "type": "Point",
+                        "direction": {"refer": "J2000", "m0": {"unit": "rad", "value": 0.4}},
+                    },
+                    "spectrum": {
+                        "type": "Tabular Spectrum",
+                        "tabFreqVal": 2.3e8 + 5e5 * channel,
+                        "ival": 16.5 - channel / 3,
+                        "qval": channel / 7,
+                        "uval": -channel / 11,
+                        "vval": np.zeros(nchan),
+                        "gain": np.complex64(1 - 2j),
+                    },
+                },
+                "nelements": np.uint32(1),
+            },
+            "fields": np.array([0], dtype=np.int32),
+            "scans": np.array([1, 2], dtype=np.int32),
+            "spws": np.empty(0, dtype=np.int32),
+            "nchan": np.int32(nchan),
+            "version": np.int16(-3),
+            "ticks": np.int64(2**40),
+            "scale": np.complex128(1 / 3 - 2j),
+            "modelled": True,
+            "names": ["3C48", "0137+331"],
+            "aliases": np.array([["a", "b", ""], ["d", "e", "f"]]),
+            "comments": np.empty(0, dtype="U1"),
+            "notes": {},
+        },
+        "numcl": np.int32(1),
+    }
+
+
+def _add_source(ms, cells, *, rows=2, manager="StandardStMan"):
+    """Link a SOURCE subtable whose SOURCE_MODEL holds the given rows."""
+    path = f"{ms}/SOURCE"
+    model = makescacoldesc(
+        "SOURCE_MODEL", {}, datamanagertype=manager, datamanagergroup="model_" + manager
+    )
+    columns = [makescacoldesc("SOURCE_ID", 0), makescacoldesc("NAME", ""), model]
+    with table(path, maketabdesc(columns), nrow=rows, ack=False) as tab:
+        for row in range(rows):
+            tab.putcell("SOURCE_ID", row, row)
+            tab.putcell("NAME", row, ["3C48", "MG0414+0534", "third"][row])
+        for row, record in cells.items():
+            tab.putcell("SOURCE_MODEL", row, record)
+    with table(str(ms), readonly=False, ack=False) as tab:
+        tab.putkeyword("SOURCE", f"Table: {path}")
+
+
+def _record_id(tmp_path, cells, **kwargs):
+    """Native ID of one synthetic MS with the given SOURCE_MODEL cells."""
+    base, variant = tmp_path / "record-base.ms", tmp_path / "record-variant.ms"
+    if not base.exists():
+        _ms(tmp_path, name=base.name)
+    shutil.rmtree(variant, ignore_errors=True)
+    shutil.copytree(base, variant)
+    _add_source(variant, cells, **kwargs)
+    return native_logical_id(variant)
+
+
+def _record_tables(ms):
+    paths = native._closure(ms)
+    with native._read_locked(paths) as handles:
+        return native._read_native(handles, paths, ms, None, None)
+
+
+def _model_column(tables):
+    source = next(item for item in tables if item["id"] == "SOURCE")
+    return next(col for col in source["columns"] if col["name"] == "SOURCE_MODEL")
+
+
+def _typed_text(path, column="SOURCE_MODEL"):
+    """casacore's own typed text of a column, the only public view of stored scalar types."""
+    out = f"{path}.txt"
+    with table(str(path), ack=False) as tab:
+        tab.toascii(out, headerfile=f"{out}.header", columnnames=[column])
+    with open(out, "rb") as stream:
+        return stream.read()
+
+
+def _record_table(tmp_path, cells, rows=1):
+    """A bare table with one record column REC."""
+    path = tmp_path / "records.tab"
+    shutil.rmtree(path, ignore_errors=True)
+    with table(str(path), maketabdesc([makescacoldesc("REC", {})]), nrow=rows, ack=False) as tab:
+        for row, record in cells.items():
+            tab.putcell("REC", row, record)
+    return path
+
+
+def _record_texts(tmp_path, cells, rows=1):
+    with table(str(_record_table(tmp_path, cells, rows)), ack=False) as tab:
+        return native._record_values(tab, "REC", 0, rows, "T")
+
+
+def _nested(depth):
+    """``depth`` records, each inside the one before it."""
+    record = {"x": np.int16(1)}
+    for _ in range(depth - 1):
+        record = {"r": record}
+    return record
+
+
+def test_native_tree_ids_without_records_are_pinned():
+    """Computed before model v3 existed: v1 and v2 content must never move."""
+    manager = {
+        "TYPE": "StandardStMan",
+        "NAME": "M",
+        "SEQNR": 0,
+        "COLUMNS": ["A"],
+        "SPEC": {"BUCKETSIZE": 4096, "IndexLength": 118, "MaxCacheSize": 2, "PERSCACHESIZE": 2},
+    }
+    column = {
+        "valueType": "double",
+        "dataManagerType": "StandardStMan",
+        "dataManagerGroup": "M",
+        "option": 0,
+        "maxlen": 0,
+        "comment": "",
+        "keywords": {"QuantumUnits": ["s"]},
+    }
+    tables = [
+        {
+            "id": "MAIN",
+            "rows": 2,
+            "descriptor": _encode({"A": column}),
+            "info": _encode({"type": "", "subType": "", "readme": ""}),
+            "managers": _encode({"*1": manager}),
+            "keywords": {"K": _encode(1.5)},
+            "references": {},
+            "columns": [
+                {
+                    "name": "A",
+                    "defined": True,
+                    "shape": [],
+                    "dtype": "float64",
+                    "digest": "ab" * 32,
+                }
+            ],
+        }
+    ]
+    assert native._version_for_tables(tables) == (native.PROFILE, native.NATIVE_MODEL)
+    assert _native_tree_id(tables) == (
+        "msutils-logical-hash/v1:6271bf026b786daead07315f3a31b510ee05277db44898216c363edb39de8993"
+    )
+    assert _native_tree_id(tables, native.NATIVE_MODEL_V2) == (
+        "msutils-logical-hash/v1:70957429a45789cf824acd0cbbad083416ec62ef03ab0e944bb07aaedd1b8cbf"
+    )
+
+
+def test_record_canonical_text_is_pinned(tmp_path):
+    """The canonical text is what is hashed: any drift changes every v3 ID."""
+    record = {
+        "n": np.uint32(1),
+        "flux": np.float32(1.5),
+        "unit": "Jy",
+        "ival": np.array([1.0, 2.0]),
+        "names": ["a"],
+        "none": np.empty(0, dtype="U1"),
+        "sub": {},
+    }
+    texts = _record_texts(tmp_path, {0: record}, rows=2)
+    assert texts[0] == (
+        '{"$type":"dict","items":['
+        '["n",{"$type":"typed-scalar","base64":"AQAAAA==","dtype":"<u4"}],'
+        '["flux",{"$type":"typed-scalar","base64":"AADAPw==","dtype":"<f4"}],'
+        '["unit",{"$type":"str","value":"Jy"}],'
+        '["ival",{"$type":"array","base64":"AAAAAAAA8D8AAAAAAAAAQA==","dtype":"<f8","shape":[2]}],'
+        '["names",{"$type":"list","items":[{"$type":"str","value":"a"}]}],'
+        '["none",{"$type":"text-array","dtype":"<U1","items":[],"shape":[0]}],'
+        '["sub",{"$type":"dict","items":[]}]]}'
+    )
+    assert texts[1] == '{"$type":"dict","items":[]}'
+    hasher = _ArrayHasher("string", (2,))
+    hasher.update(texts)
+    assert hasher.hexdigest() == "a6f7bed3301d9c09b11fb224c7f3f50d632e6689e67ffc1f59a7fb04b3fdf788"
+
+
+def test_record_id_covers_values_types_names_and_order(tmp_path):
+    identity = _record_id(tmp_path, {0: _component_list()})
+    assert _record_id(tmp_path, {0: _component_list()}) == identity
+
+    def spectral_ulp(record):
+        ival = record["cl_0"]["container"]["component0"]["spectrum"]["ival"]
+        ival[233] = np.nextafter(ival[233], np.inf)
+
+    def rename(record):
+        component = record["cl_0"]["container"]["component0"]
+        component["Label"] = component.pop("label")
+
+    def set_field(name, value):
+        return lambda record: record["cl_0"].update({name: value})
+
+    edits = {
+        "spectral value by one ulp": spectral_ulp,
+        "Float to Double": lambda r: r["cl_0"]["container"]["component0"].update(
+            optParallacticAngle=float(np.float32(0.1))
+        ),
+        "uInt to Int": lambda r: r["cl_0"]["container"].update(nelements=np.int32(1)),
+        "array dtype": set_field("fields", np.array([0], dtype=np.int64)),
+        "array shape": set_field("scans", np.array([[1, 2]], dtype=np.int32)),
+        "empty vector type": set_field("comments", np.empty(0, dtype=np.int32)),
+        "boolean to integer": set_field("modelled", np.int32(1)),
+        "field order": lambda r: r.update(cl_0=dict(reversed(r["cl_0"].items()))),
+        "field name case": rename,
+    }
+    seen = {identity}
+    for label, edit in edits.items():
+        record = _component_list()
+        edit(record)
+        changed = _record_id(tmp_path, {0: record})
+        assert changed not in seen, label
+        seen.add(changed)
+
+
+def test_record_cells_are_defined_unless_the_table_has_no_rows(tmp_path):
+    """casacore calls every record cell defined and reads an unwritten one as
+    {}, so the two cannot differ; only a table without rows has none."""
+    written = _record_id(tmp_path, {0: _component_list(), 1: {}})
+    assert _record_id(tmp_path, {0: _component_list()}) == written
+    tables = _record_tables(tmp_path / "record-variant.ms")
+    assert native._version_for_tables(tables) == (native.PROFILE_V3, native.NATIVE_MODEL_V3)
+    column = _model_column(tables)
+    assert (column["defined"], column["shape"], column["dtype"]) == (True, [], "record")
+    empty = _record_id(tmp_path, {}, rows=0)
+    assert empty != written
+    tables = _record_tables(tmp_path / "record-variant.ms")
+    assert native._version_for_tables(tables) == (native.PROFILE_V3, native.NATIVE_MODEL_V3)
+    assert _model_column(tables) == {
+        "name": "SOURCE_MODEL",
+        "defined": False,
+        "shape": None,
+        "dtype": "record",
+        "digest": None,
+    }
+
+
+def test_unsupported_nested_value_names_its_field(tmp_path):
+    with pytest.raises(NativePreservationRefusal) as exc:
+        _record_id(tmp_path, {1: {"ok": 1.0, "a": {"b": ["fine", "x\ny"]}}})
+    refusal = exc.value
+    assert refusal.code == "record-value"
+    assert (refusal.table, refusal.column, refusal.row) == ("SOURCE", "SOURCE_MODEL", 1)
+    assert refusal.field == ("a", "b")
+    assert str(refusal).startswith("record-value at SOURCE/SOURCE_MODEL/1 field 'a'/'b': ")
+
+
+@pytest.mark.parametrize(
+    ("missing", "code", "field"),
+    [
+        ("uInt", "record-type", ("cl_0", "container", "nelements")),
+        ("Float", "record-type", ("cl_0", "container", "component0", "optParallacticAngle")),
+        ("Double", "record-value", ("cl_0", "container", "component0", "flux", "value")),
+    ],
+)
+def test_unsupported_record_types_name_their_field(tmp_path, monkeypatch, missing, code, field):
+    # python-casacore cannot write a uChar into a record, so an unsupported
+    # nested type is simulated by narrowing the supported map.
+    types = {kind: name for kind, name in native._RECORD_TYPES.items() if kind != missing}
+    monkeypatch.setattr(native, "_RECORD_TYPES", types)
+    refusal = _refusal(code, _record_id, tmp_path, {0: _component_list()})
+    assert (refusal.table, refusal.column, refusal.row) == ("SOURCE", "SOURCE_MODEL", 0)
+    assert refusal.field == field
+
+
+def test_record_size_ceilings(tmp_path, monkeypatch):
+    cells = {1: {"a": {"big": np.zeros(16)}}}
+    with monkeypatch.context() as patch:
+        patch.setattr(native, "_MAX_METADATA_BYTES", 127)
+        refusal = _refusal("record-size", _record_texts, tmp_path, cells, 2)
+        assert (refusal.row, refusal.field) == (1, ("a", "big"))
+    size = len(_record_texts(tmp_path, cells, 2)[1])
+    monkeypatch.setattr(native, "_MAX_RECORD_BYTES", size)
+    assert len(_record_texts(tmp_path, cells, 2)[1]) == size
+    monkeypatch.setattr(native, "_MAX_RECORD_BYTES", size - 1)
+    refusal = _refusal("record-size", _record_texts, tmp_path, cells, 2)
+    assert (refusal.row, refusal.field) == (1, ())
+
+
+@pytest.mark.parametrize(
+    ("damage", "field"),
+    [
+        (lambda data: data.replace(b"n: Int 5", b"n: Int 6"), ("sub", "n")),
+        (lambda data: data.replace(b"n: Int 5", b"m: Int 5"), ("sub", "n")),
+        (lambda data: data.replace(b"n: Int 5", b"n: Float 5"), ("sub", "n")),
+        (lambda data: data.replace(b"Float 1.5", b"Complex 1.5"), ("f",)),
+        (lambda data: data.replace(b'"a\nb"', b'"a"'), ("s",)),
+        (lambda data: data.replace(b"Short array", b"Int array"), ("v",)),
+        (lambda data: data.replace(b"shape [3, 2]", b"shape [2, 3]"), ("v",)),
+        (lambda data: data.replace(b"l: String array", b"l: Int array"), ("l",)),
+        (lambda data: data.replace(b"g: String array", b"g: Int array"), ("g",)),
+        (lambda data: data.replace(b"  }\n}", b"    y: Int 1\n  }\n}"), ("sub",)),
+        (lambda data: data + b"{}\n", ()),
+        (lambda data: data[:-1], ()),
+        (lambda data: b"", ()),
+    ],
+)
+def test_record_text_that_disagrees_with_the_cell_is_refused(tmp_path, monkeypatch, damage, field):
+    """The types come from a print format, so any surprise in it must refuse."""
+    record = {
+        "f": np.float32(1.5),
+        "s": "a\nb",
+        "v": np.zeros((2, 3), dtype=np.int16),
+        "l": ["a"],
+        "g": np.array([["a", "b"]]),
+        "sub": {"n": np.int32(5)},
+    }
+    assert _record_texts(tmp_path, {0: record})[0]
+    original = native._RecordText
+    monkeypatch.setattr(native, "_RecordText", lambda data: original(damage(data)))
+    refusal = _refusal("record-type", _record_texts, tmp_path, {0: record})
+    assert (refusal.table, refusal.column, refusal.row) == ("T", "REC", 0)
+    assert refusal.field == field
+
+
+def test_record_cell_casacore_cannot_read_is_refused(tmp_path):
+    """Non-UTF-8 text is legal in casacore; python-casacore raises on reading it."""
+    source = _ms(tmp_path)
+    _add_source(source, {1: {"s": "UNREADABLE"}})
+    files = [path for path in (source / "SOURCE").iterdir() if path.is_file()]
+    (stored,) = [path for path in files if b"UNREADABLE" in path.read_bytes()]
+    stored.write_bytes(stored.read_bytes().replace(b"UNREADABLE", b"\xff" * 10))
+    refusal = _refusal("record-read", native_logical_id, source)
+    assert "cannot read the record" in refusal.reason
+    assert (refusal.table, refusal.column, refusal.row) == ("SOURCE", "SOURCE_MODEL", 1)
+    assert refusal.field == ()
+
+
+def test_record_cell_that_is_not_a_record_is_refused(tmp_path, monkeypatch):
+    # No known cell reads this way, so the read itself is simulated.
+    source = _ms(tmp_path)
+    _add_source(source, {1: {"s": "x"}})
+    original = table.getcell
+
+    def getcell(self, name, row):
+        return ["x"] if (name, row) == ("SOURCE_MODEL", 1) else original(self, name, row)
+
+    monkeypatch.setattr(table, "getcell", getcell)
+    refusal = _refusal("record-read", native_logical_id, source)
+    assert refusal.reason == "list in a record column"
+    assert (refusal.table, refusal.column, refusal.row) == ("SOURCE", "SOURCE_MODEL", 1)
+    assert refusal.field == ()
+
+
+def test_record_strings_cannot_forge_a_type(tmp_path):
+    """Names and strings are compared literally, however much they look like text."""
+    record = {
+        "s": "x\n  n: Int 5\n}\n{",
+        "odd: Int 7\nname": np.float32(2.5),
+        "n": np.int16(5),
+        "": np.uint32(4_000_000_000),
+        "$type": "dict",
+        "café ☃": 'a"b',
+    }
+    text = _record_texts(tmp_path, {0: record})[0]
+    restored = native._record_from_text(text, "T", "REC", 0)
+    assert list(restored) == list(record)
+    for name, value in record.items():
+        assert type(restored[name]) is type(value) and restored[name] == value
+
+
+def test_only_single_precision_record_scalars_lose_a_signalling_nan(tmp_path):
+    """python-casacore widens them to double on reading, which sets the quiet bit."""
+    single = np.array([0x7F812345, 0xFF812345], dtype=np.uint32)
+    double = np.array([0x7FF0000000012345], dtype=np.uint64).view(np.float64)
+    record = {
+        "float": single.view(np.float32)[0],
+        "complex": single.view(np.complex64)[0],
+        "floats": single.view(np.float32),
+        "double": double[0],
+    }
+    path = _record_table(tmp_path, {0: record})
+    # The cell itself holds the signalling bits: the loss is in the read.
+    stored = b"".join(file.read_bytes() for file in path.iterdir())
+    assert stored.count(single[:1].astype(">u4").tobytes()) == 3
+    with table(str(path), ack=False) as tab:
+        text = native._record_values(tab, "REC", 0, 1, "T")[0]
+    restored = native._record_from_text(text, "T", "REC", 0)
+    quiet = single | 0x00400000
+    assert restored["float"].tobytes() == quiet[:1].tobytes()
+    assert restored["complex"].tobytes() == quiet.tobytes()
+    assert restored["floats"].tobytes() == single.tobytes()
+    assert restored["double"].tobytes() == double.tobytes()
+
+
+def test_record_depth_is_bounded_where_capture_and_payload_agree(tmp_path):
+    deepest = native._MAX_RECORD_DEPTH
+    text = _record_texts(tmp_path, {0: _nested(deepest)})[0]
+    assert native._record_from_text(text, "T", "REC", 0) == _nested(deepest)
+    refusal = _refusal("record-value", _record_texts, tmp_path, {0: _nested(deepest + 1)})
+    assert refusal.field == ("r",) * deepest
+    deeper = f'{{"$type":"dict","items":[["r",{text}]]}}'
+    refusal = _refusal("payload-record", native._record_from_text, deeper, "T", "REC", 4)
+    assert refusal.field == ("r",) * deepest
+
+
+def _one_field(envelope):
+    return json.dumps(
+        {"$type": "dict", "items": [["a", envelope]]}, sort_keys=True, separators=(",", ":")
+    )
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "",
+        "not json",
+        "[]",
+        '{"$type":"none"}',
+        '{"$type":"str","value":"x"}',
+        '{"$type":"dict", "items":[]}',
+        '{"$type":"dict","items":[],"items":[]}',
+        '{"$type":"dict","items":[["a",{"$type":"str","value":"x"}],["a",{"$type":"str","value":"y"}]]}',
+        _one_field({"$type": "int", "value": "5"}),
+        _one_field({"$type": "float", "hex": "0x1.0p+0"}),
+        _one_field({"$type": "none"}),
+        _one_field({"$type": "tuple", "items": []}),
+        _one_field(_encode(np.float32(1.5))),
+        _one_field({"$type": "list", "items": []}),
+        _one_field({"$type": "list", "items": [{"$type": "int", "value": "5"}]}),
+        _one_field({"$type": "list", "items": [{"$type": "str", "value": "x\ny"}]}),
+        _one_field({"$type": "str", "value": "x\0y"}),
+        _one_field({"$type": "str", "value": "\ud800"}),
+        _one_field({"$type": "str", "value": 5}),
+        _one_field({"$type": "typed-scalar", "dtype": "|u1", "base64": "AQ=="}),
+        _one_field({"$type": "typed-scalar", "dtype": "|b1", "base64": "AQ=="}),
+        _one_field({"$type": "typed-scalar", "dtype": ">i2", "base64": "AQA="}),
+        _one_field({"$type": "typed-scalar", "dtype": "<i4", "base64": "AQA="}),
+        _one_field({"$type": "typed-scalar", "dtype": "<i2", "base64": "AQA=", "x": 1}),
+        _one_field({"$type": "typed-scalar", "dtype": "<i2"}),
+        _one_field({"$type": "array", "dtype": "|u1", "shape": [1], "base64": "AQ=="}),
+        _one_field({"$type": "array", "dtype": "<i2", "shape": [], "base64": "AQA="}),
+        _one_field({"$type": "array", "dtype": "<i2", "shape": [2**40], "base64": "AQA="}),
+        _one_field({"$type": "text-array", "dtype": "<U2", "shape": [0], "items": []}),
+        _one_field({"$type": "text-array", "dtype": "<U1", "shape": [1], "items": ["x"]}),
+        _one_field(_encode({"shape": [2, 2], "array": ["a", "b", "c"]})),
+        _one_field(_encode({"shape": [2], "array": ["a", "b"]})),
+        json.dumps(_encode({"shape": [1, 1], "array": ["a"]}), separators=(",", ":")),
+        _one_field({"$type": "x"}) * 2,
+    ],
+)
+def test_payload_record_refuses_what_capture_never_writes(text):
+    refusal = _refusal("payload-record", native._record_from_text, text, "SOURCE", "MODEL", 7)
+    assert (refusal.table, refusal.column, refusal.row) == ("SOURCE", "MODEL", 7)
+
+
+def test_metadata_codec_does_not_know_record_envelopes():
+    """A typed scalar belongs to record text; v1/v2 keywords must keep refusing it."""
+    _refusal("metadata-codec", _decode, {"$type": "typed-scalar", "dtype": "<i2", "base64": "AQA="})
+
+
+def test_record_chunks_never_exceed_the_row_ceiling():
+    def rows(nrows, block_rows):
+        return native._chunk_rows("record", (), nrows, block_rows, "SOURCE", "SOURCE_MODEL")
+
+    assert rows(100, None) == 32
+    assert rows(100, 7) == 7
+    assert rows(100, 1000) == 32
+    assert rows(5, None) == 5
+
+
+def test_python_casacore_record_behaviour_the_design_relies_on(tmp_path):
+    """Sentinels: if one moves, review record capture before trusting it."""
+    path = _record_table(
+        tmp_path,
+        {0: {"f": np.float32(0.5), "i": 5, "u": np.uint8(1), "e": {}, "a": np.zeros((2, 3))}},
+        rows=2,
+    )
+    with table(str(path), ack=False) as tab:
+        assert tab.getcoldesc("REC")["valueType"] == "record"
+        cell = tab.getcell("REC", 0)
+        assert [type(cell[name]) for name in "fiu"] == [float, int, int]
+        assert tab.getcell("REC", 1) == {} and tab.iscelldefined("REC", 1)
+        with pytest.raises(RuntimeError):
+            native._tables.query("SELECT ISDEFINED(REC) AS D FROM $1", [tab]).__enter__()
+    assert _typed_text(path, "REC") == (
+        b"{  f: Float 0.5\n"
+        b"  i: Int64 5\n"
+        b"  u: Int 1\n"
+        b"  e: {\n"
+        b"  }\n"
+        b"  a: Double array with shape [3, 2]\n"
+        b"    [0, 0, 0, 0, 0, 0]\n"
+        b"}\n"
+        b"{}\n"
+    )
+
+
+def _record_source(tmp_path, cells, **kwargs):
+    source, state = _source(tmp_path)
+    _add_source(source, cells, **kwargs)
+    return source, state
+
+
+def _assert_same_record(actual, expected):
+    assert type(actual) is type(expected)
+    if isinstance(expected, dict):
+        assert list(actual) == list(expected)
+        for name in expected:
+            _assert_same_record(actual[name], expected[name])
+    elif isinstance(expected, np.ndarray):
+        assert (actual.dtype, actual.shape) == (expected.dtype, expected.shape)
+        assert actual.tobytes() == expected.tobytes()
+    else:
+        assert actual == expected
+
+
+@pytest.mark.parametrize("semantic_filters", [None, "packbits-delta"])
+def test_record_column_restores_without_the_source(zarr_lib, arcae, tmp_path, semantic_filters):
+    source, state = _record_source(tmp_path, {0: _component_list()})
+    identity = native_logical_id(source)
+    bundle = capture_native_preservation(
+        source, state, tmp_path / "bundle", semantic_filters=semantic_filters
+    )
+    manifest = _manifest(bundle)
+    assert (manifest["profile"], manifest["native_model"]) == (
+        "fixed-shape-defined-or-empty/v3",
+        "msutils-native-model/v3",
+    )
+    column = _model_column(manifest["tables"])
+    assert (column["defined"], column["shape"], column["dtype"]) == (True, [], "record")
+    payload = json.loads((bundle / "native.zarr/SOURCE/SOURCE_MODEL/zarr.json").read_text())
+    assert (payload["data_type"], payload["shape"]) == ("string", [2])
+    ids = verify_native_preservation(state, bundle)
+    assert (ids.profile, ids.native_model) == (native.PROFILE_V3, native.NATIVE_MODEL_V3)
+    assert ids.native_logical_id == identity
+    with table(str(source / "SOURCE"), ack=False) as tab:
+        cells = [tab.getcell("SOURCE_MODEL", row) for row in range(2)]
+    printed = _typed_text(source / "SOURCE")
+    source.rename(tmp_path / "hidden.ms")
+    target = tmp_path / "target.ms"
+    materialize_exact_native(state, target, bundle, expected_native_logical_id=identity)
+    assert native_logical_id(target) == identity
+    assert _typed_text(target / "SOURCE") == printed
+    with table(str(target / "SOURCE"), ack=False) as tab:
+        _assert_same_record(tab.getcell("SOURCE_MODEL", 0), cells[0])
+        assert tab.getcell("SOURCE_MODEL", 1) == cells[1] == {}
+        assert tab.getcol("NAME") == ["3C48", "MG0414+0534"]
+
+
+def test_main_record_column_restores_without_the_source(zarr_lib, arcae, tmp_path):
+    source, state = _source(tmp_path, ntime=3)
+    with table(str(source), readonly=False, ack=False) as tab:
+        tab.addcols(makescacoldesc("CUSTOM_RECORD", {}))
+        tab.putcell("CUSTOM_RECORD", 0, _component_list())
+        tab.putcell("CUSTOM_RECORD", 2, {"x": np.int16(4)})
+        cells = [tab.getcell("CUSTOM_RECORD", row) for row in range(3)]
+    identity = native_logical_id(source)
+    printed = _typed_text(source, "CUSTOM_RECORD")
+    bundle = capture_native_preservation(source, state, tmp_path / "bundle")
+    main = _manifest(bundle)["tables"][0]
+    assert (main["id"], main["columns"][-1]["name"]) == ("MAIN", "CUSTOM_RECORD")
+    assert main["columns"][-1]["dtype"] == "record"
+    source.rename(tmp_path / "hidden.ms")
+    assert verify_native_preservation(state, bundle).native_logical_id == identity
+    target = tmp_path / "target.ms"
+    materialize_exact_native(state, target, bundle, expected_native_logical_id=identity)
+    assert native_logical_id(target) == identity
+    assert _typed_text(target, "CUSTOM_RECORD") == printed
+    with table(str(target), ack=False) as tab:
+        for row, cell in enumerate(cells):
+            _assert_same_record(tab.getcell("CUSTOM_RECORD", row), cell)
+
+
+def test_incremental_and_deepest_records_restore(zarr_lib, arcae, tmp_path):
+    """IncrementalStMan repeats the previous row's record in an unwritten row."""
+    cells = {0: _nested(native._MAX_RECORD_DEPTH), 2: {"x": np.int16(4)}}
+    source, state = _record_source(tmp_path, cells, rows=3, manager="IncrementalStMan")
+    with table(str(source / "SOURCE"), ack=False) as tab:
+        assert tab.getcell("SOURCE_MODEL", 1) == tab.getcell("SOURCE_MODEL", 0)
+    bundle = capture_native_preservation(source, state, tmp_path / "bundle", block_rows=2)
+    target = tmp_path / "target.ms"
+    materialize_exact_native(state, target, bundle)
+    assert native_logical_id(target) == native_logical_id(source)
+    assert _typed_text(target / "SOURCE") == _typed_text(source / "SOURCE")
+
+
+def test_zero_row_record_column_restores(zarr_lib, arcae, tmp_path):
+    source, state = _record_source(tmp_path, {}, rows=0)
+    bundle = capture_native_preservation(source, state, tmp_path / "bundle")
+    assert not (bundle / "native.zarr" / "SOURCE" / "SOURCE_MODEL").exists()
+    target = tmp_path / "target.ms"
+    materialize_exact_native(state, target, bundle)
+    assert native_logical_id(target) == native_logical_id(source)
+
+
+def _swap_scalar_type(record):
+    record["cl_0"]["container"]["nelements"] = np.int32(1)
+
+
+def _swap_spectral_value(record):
+    record["cl_0"]["container"]["component0"]["spectrum"]["ival"][5] = 0.0
+
+
+def _swap_string_array(record):
+    record["cl_0"]["aliases"][0, 0] = "z"
+
+
+def _drop_field(record):
+    del record["cl_0"]["notes"]
+
+
+def _unreadable_field(record):
+    record["cl_0"]["names"] = ["x\ny"]
+
+
+@pytest.mark.parametrize(
+    ("corrupt", "field"),
+    [
+        (_swap_scalar_type, ("cl_0", "container", "nelements")),
+        (_swap_spectral_value, ("cl_0", "container", "component0", "spectrum", "ival")),
+        (_swap_string_array, ("cl_0", "aliases")),
+        (_drop_field, ("cl_0", "notes")),
+        (_unreadable_field, ("cl_0", "names")),
+    ],
+)
+def test_verification_names_the_differing_record_field(zarr_lib, arcae, tmp_path, corrupt, field):
+    source, state = _record_source(tmp_path, {0: _component_list()})
+    bundle = capture_native_preservation(source, state, tmp_path / "bundle")
+    target = tmp_path / "target.ms"
+
+    class CorruptingWriter(native.ArcaeWriter):
+        def write(self, plan, destination):
+            super().write(plan, destination)
+            record = _component_list()
+            corrupt(record)
+            with table(str(destination / "SOURCE"), readonly=False, ack=False) as tab:
+                tab.putcell("SOURCE_MODEL", 0, record)
+
+    refusal = _refusal(
+        "verify-cell", materialize_exact_native, state, target, bundle, writer=CorruptingWriter()
+    )
+    assert (refusal.table, refusal.column, refusal.row) == ("SOURCE", "SOURCE_MODEL", 0)
+    assert refusal.field == field
+    assert len(str(refusal)) < 300  # not a dump of two records
+    assert not target.exists()
+
+
+def test_verification_names_a_differing_scalar_string(zarr_lib, arcae, tmp_path):
+    source, state = _record_source(tmp_path, {})
+    bundle = capture_native_preservation(source, state, tmp_path / "bundle")
+
+    class CorruptingWriter(native.ArcaeWriter):
+        def write(self, plan, destination):
+            super().write(plan, destination)
+            with table(str(destination / "SOURCE"), readonly=False, ack=False) as tab:
+                tab.putcell("NAME", 1, "elsewhere")
+
+    refusal = _refusal(
+        "verify-cell",
+        materialize_exact_native,
+        state,
+        tmp_path / "target.ms",
+        bundle,
+        writer=CorruptingWriter(),
+    )
+    assert (refusal.table, refusal.column, refusal.row) == ("SOURCE", "NAME", 1)
+    assert refusal.field is None
+
+
+def test_plan_refuses_a_consistently_edited_record_payload(zarr_lib, tmp_path):
+    """Digests and IDs recomputed over a malformed record still must not reach the writer."""
+    from msutils import logical_id
+
+    source, state = _record_source(tmp_path, {0: _component_list()})
+    bundle = capture_native_preservation(source, state, tmp_path / "bundle")
+    payload = bundle / "native.zarr"
+    array = zarr_lib.open_array(
+        zarr_lib.storage.LocalStore(str(payload / "SOURCE" / "SOURCE_MODEL")), mode="r+"
+    )
+    array[1] = '{"items":[],"$type":"dict"}'
+    _refusal("payload-changed", plan_reconstruction, state, bundle)
+    manifest = _manifest(bundle)
+    hasher = _ArrayHasher("string", (2,))
+    hasher.update(np.asarray(array[:]).astype(object))
+    _model_column(manifest["tables"])["digest"] = hasher.hexdigest()
+    manifest["payload"]["logical_id"] = logical_id(payload)
+    manifest["native_logical_id"] = _native_tree_id(manifest["tables"], native.NATIVE_MODEL_V3)
+    _write_manifest(bundle, manifest)
+    refusal = _refusal("payload-record", verify_native_preservation, state, bundle)
+    assert (refusal.table, refusal.column, refusal.row) == ("SOURCE", "SOURCE_MODEL", 1)
+
+
+@pytest.mark.parametrize(
+    ("dtype", "code", "reason"),
+    [
+        ("int32", "payload-structure", "array is int32[2], manifest has string[2]"),
+        # The right type passes the structure check and reaches the digests, so
+        # nothing else about the replaced array is at fault above.
+        (str, "payload-changed", "payload values differ from the captured digest"),
+    ],
+)
+def test_plan_refuses_a_record_payload_of_another_type(zarr_lib, tmp_path, dtype, code, reason):
+    source, state = _record_source(tmp_path, {0: _component_list()})
+    bundle = capture_native_preservation(source, state, tmp_path / "bundle")
+    payload = bundle / "native.zarr"
+    shutil.rmtree(payload / "SOURCE" / "SOURCE_MODEL")
+    zarr_lib.create_array(
+        store=zarr_lib.storage.LocalStore(str(payload)),
+        name="SOURCE/SOURCE_MODEL",
+        shape=(2,),
+        dtype=dtype,
+    )
+    refusal = _refusal(code, plan_reconstruction, state, bundle)
+    assert (refusal.table, refusal.column) == ("SOURCE", "SOURCE_MODEL")
+    assert refusal.reason == reason
+
+
+def test_plan_refuses_mislabelled_record_bundles(zarr_lib, tmp_path):
+    source, state = _record_source(tmp_path, {0: _component_list()})
+    bundle = capture_native_preservation(source, state, tmp_path / "bundle")
+    original = _manifest(bundle)
+    for profile, model in (
+        (native.PROFILE, native.NATIVE_MODEL),
+        (native.PROFILE_V2, native.NATIVE_MODEL_V2),
+        (native.PROFILE_V3, native.NATIVE_MODEL_V2),
+    ):
+        _write_manifest(bundle, dict(original, profile=profile, native_model=model))
+        _refusal("bundle-version", verify_native_preservation, state, bundle)
+    for damage in ({"shape": [1]}, {"dtype": "string"}):
+        manifest = json.loads(json.dumps(original))
+        _model_column(manifest["tables"]).update(damage)
+        _write_manifest(bundle, manifest)
+        refusal = _refusal("bundle-column", verify_native_preservation, state, bundle)
+        assert (refusal.table, refusal.column) == ("SOURCE", "SOURCE_MODEL")

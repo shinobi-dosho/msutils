@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+### Added
+
+- Exact-native hashing, preservation, verification and reconstruction support
+  record-valued columns such as `SOURCE.SOURCE_MODEL`, which previously refused
+  with `column-type` (#79). Nested field names and order, scalar types, array
+  dtypes and shapes, and exact values are preserved and covered by the native
+  logical ID. An MS with a record column uses the new profile
+  `fixed-shape-defined-or-empty/v3` and `msutils-native-model/v3`; every other
+  MS keeps its profile, native ID and bundle form, and existing bundles remain
+  readable. casacore reports every record cell as defined and reads an
+  unwritten one as `{}`, so those two are not distinguished. A nested type that
+  cannot be restored exactly refuses, and `NativePreservationRefusal.field`
+  gives the path of the field.
+
 ### Changed
 
 - The `exact-native` and `reconstruction` extras now pin arcae 0.5.9 instead
@@ -33,6 +47,8 @@
 - `to_msv2()` merged all observations and processors into ID 0, set feed
   receptor angles to zero, dropped the sign of descending channel widths and
   lost uneven ones, and labelled GEO frequencies TOPO.
+- A restored scalar string cell that differs from the bundle refuses with
+  `verify-cell` naming its row, instead of raising `AttributeError`.
 
 ## 3.2.0
 

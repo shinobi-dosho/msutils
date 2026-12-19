@@ -158,16 +158,23 @@ The exact mode accepts fixed-shape columns whose cells are all defined or all
 undefined, including uniformly defined zero-length cells. It preserves the
 native dtype of typed empty keyword arrays. A bare empty keyword list is
 accepted only when native TaQL confirms a string array; ambiguous numeric
-lists refuse. Mixed definedness, ragged cells, external table references and
-managers outside Standard, Incremental, TiledColumn and TiledShape refuse with
-a structured ``NativePreservationRefusal`` identifying the table, column and
-row where possible. The baseline experiment's mixed-definedness
-``CUSTOM_VARIABLE`` still refuses. References must belong to the subtables
-named by the MAIN table. Table, column and keyword names must be identifiers
-(letters, digits and underscores, starting with a letter or underscore). Typed metadata
-arrays are limited to 64 MiB and eight dimensions. This profile does not
-discover nested referenced tables. A future
-native-cell adapter can widen that boundary.
+lists refuse. Record columns such as ``SOURCE.SOURCE_MODEL`` are accepted, with
+their nested field names and order, scalar types, array dtypes and shapes, and
+exact values. casacore reports every record cell as defined and reads an
+unwritten one as the empty record ``{}``, so the two are preserved alike. A
+``uChar`` inside a record, or a record with fields named both ``shape`` and
+``array``, refuses, because python-casacore cannot write it back unchanged.
+Mixed definedness, ragged cells, external table references and managers outside
+Standard, Incremental, TiledColumn and TiledShape refuse with a structured
+``NativePreservationRefusal`` identifying the table, column and row, and the
+field path inside a record, where possible. The baseline experiment's
+mixed-definedness ``CUSTOM_VARIABLE`` still refuses. References must belong to
+the subtables named by the MAIN table. Table, column and keyword names must be
+identifiers (letters, digits and underscores, starting with a letter or
+underscore). Typed metadata arrays are limited to 64 MiB and eight dimensions.
+One record cell holds about 48 MiB of array data at most; see
+:doc:`reconstruction`. This profile does not discover nested referenced tables.
+A future native-cell adapter can widen that boundary.
 
 Reconstruction writes to a private sibling, reopens every table with
 python-casacore, checks native descriptors, keywords, managers, definedness
@@ -184,10 +191,11 @@ manager comparison: only ``StandardStMan.SPEC.IndexLength`` is excluded from
 the raw ``getdminfo()`` record. Sources using newly supported
 first-axis-empty keyword arrays, zero-length cells or tiled managers use
 profile and native model v2. An array with shape ``(2, 0)`` was already
-accepted by v1 and keeps its v1 ID.
-Model v2 compares manager type, name, column bindings and declared settings,
-including bucket size, cache configuration and ``DEFAULTTILESHAPE``. It
-excludes outer ``SEQNR`` and physical fields casacore regenerates: Standard
+accepted by v1 and keeps its v1 ID. Any record column selects profile and
+native model v3, which msutils 3.2.0 and earlier refuse.
+Models v2 and v3 compare manager type, name, column bindings and declared
+settings, including bucket size, cache configuration and ``DEFAULTTILESHAPE``.
+They exclude outer ``SEQNR`` and physical fields casacore regenerates: Standard
 ``IndexLength``, tiled ``HYPERCUBES`` and nested ``SEQNR``, and TiledShape
 ``IndexSize``. The bundle retains the complete raw manager record as evidence
 and for target creation. Casacore may choose different actual tile shapes;

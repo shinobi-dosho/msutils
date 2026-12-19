@@ -142,12 +142,14 @@ def capture_native_preservation(
 ):
     """Capture a versioned, data-only exact-native bundle for one MSv4 state.
 
-    Fixed-shape, fully-defined or wholly-undefined columns are supported;
-    mixed undefinedness and ragged cells are refused before publication.
+    Fixed-shape, fully-defined or wholly-undefined columns are supported,
+    and so are record columns such as ``SOURCE.SOURCE_MODEL``; mixed
+    undefinedness and ragged cells are refused before publication.
 
     The bundle is a new directory holding ``manifest.json`` and
     ``native.zarr``, a Zarr v3 hierarchy with one group per table and one
-    array per defined column in the column's exact casacore type. It records
+    array per defined column in the column's exact casacore type (a record
+    column is an array of canonical typed text, one string per row). It records
     three logical IDs -- the MSv4 tree's, the payload's and the native MS's
     (:func:`native_logical_id`) -- and is read back and re-hashed before it
     is published. Needs ``msutils[msv4]`` (zarr).
@@ -157,9 +159,10 @@ def capture_native_preservation(
         msv4: The MSv4 Zarr v3 tree to bind the bundle to.
         bundle: New directory to create (refused if it exists).
         block_rows: Rows per payload chunk. ``None`` (default) sizes chunks
-            to about 64 MiB decoded (4096 rows for strings). It is a storage
-            choice only: it does not change any logical ID, and a chunk above
-            2 GiB decoded is refused with ``chunk-size``.
+            to about 64 MiB decoded (4096 rows for strings). A chunk of
+            records never exceeds 32 rows. It is a storage choice only: it
+            does not change any logical ID, and a chunk above 2 GiB decoded is
+            refused with ``chunk-size``.
         semantic_filters: Optional lossless storage selection: ``packbits`` for
             boolean columns, ``delta`` for integer columns, or ``packbits-delta``
             for both. Other columns retain Zstd. Native dtypes, preservation
@@ -182,6 +185,8 @@ def native_logical_id(ms: str) -> str:
     the profile exactly as :func:`capture_native_preservation` does. Needs
     only the base install; holds read locks while the MS's files are hashed
     twice (to detect concurrent writers) and every defined cell is read once.
+    Reading a record column needs a writable temporary directory, outside the
+    MS, for casacore's printed form of up to 32 rows at a time.
     """
     from ._native_preservation import native_logical_id as native
 
@@ -191,14 +196,15 @@ def native_logical_id(ms: str) -> str:
 def verify_native_preservation(msv4: str, bundle: str) -> NativePreservationIds:
     """Check a preservation bundle against its MSv4 tree without writing anything.
 
-    Performs every check exact-native restoration performs before writing:
-    bundle version and structure, the payload's reading policy and layout,
-    every column digest, and the recomputed payload, native and MSv4 logical
-    IDs. Returns those IDs; refuses with :class:`NativePreservationRefusal`.
-    Costs one full read of the payload and one of the MSv4 tree. A string
-    chunk's decoded size cannot be bounded in advance, so an untrusted bundle
-    or tree can exhaust memory rather than refuse. Needs ``msutils[msv4]``
-    (zarr).
+    Performs every check exact-native restoration performs before writing, in
+    its order: bundle version and structure, the MSv4 tree's logical ID, the
+    payload's reading policy and layout, every column digest, the recomputed
+    payload and native logical IDs, and every payload record. Returns the
+    three IDs; refuses with :class:`NativePreservationRefusal`. Costs one full
+    read of the payload, a second of its record columns, and one of the MSv4
+    tree. A string chunk's decoded size cannot be bounded in advance, so an
+    untrusted bundle or tree can exhaust memory rather than refuse. Needs
+    ``msutils[msv4]`` (zarr).
     """
     from ._native_preservation import verify_native_preservation as verify
 
