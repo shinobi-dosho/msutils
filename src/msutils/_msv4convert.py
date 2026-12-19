@@ -87,7 +87,9 @@ def to_msv2(
             stage = stage_root / "candidate.ms"
             _create(plan, stage, weight_spectrum)
             _write_subtables(plan, stage)
-            _verify_main(stage, _write_main(plan, stage, weight_spectrum, rowchunk))
+            written = _write_main(plan, stage, weight_spectrum, rowchunk)
+            _verify_main(stage, written)
+            _report_absent(plan, written, msv4)
 
             from .info import msinfo
 
@@ -100,6 +102,21 @@ def to_msv2(
             node.close()
     info.path = os.path.abspath(destination)
     return info
+
+
+def _report_absent(plan: Plan, written: list, msv4) -> None:
+    rows = sum(count for _, count, _ in written)
+    samples = sum(part.nsamples for part in plan.partitions)
+    if not rows:
+        raise ValueError("MSv4 processing set contains no correlated visibility rows, only padding")
+    if rows != samples:
+        LOGGER.info(
+            "%s: wrote %d rows; %d of %d samples are padding for rows the MSv2 did not have",
+            os.fspath(msv4),
+            rows,
+            samples - rows,
+            samples,
+        )
 
 
 def _refuse_existing(destination: Path, overwrite: bool) -> None:
@@ -244,7 +261,10 @@ def _verify_main(stage: Path, written: list[tuple[int, int, dict[str, int]]]) ->
 def _chunks(
     part: PartitionPlan, weight_spectrum: bool, rowchunk: int | None
 ) -> Iterator[dict[str, np.ndarray]]:
-    """MAIN columns for successive blocks of times, rows ordered by time then baseline."""
+    """MAIN columns for successive blocks of times, rows ordered by time then baseline.
+
+    Samples that only pad the grid are left out, so a block may be short.
+    """
     ds = part.ds
     nbase = len(part.antenna1)
     nchan, ncorr = part.cell
@@ -258,49 +278,62 @@ def _chunks(
 
     for start in range(0, len(part.time), rowchunk):
         chunk = slice(start, min(start + rowchunk, len(part.time)))
-        times = part.time[chunk]
-        count = len(times) * nbase
+        # One flat index per time and baseline: the row order of the output.
+        time_index, baseline = (
+            index.reshape(-1) for index in np.mgrid[chunk, slice(0, nbase)].astype(np.intp)
+        )
 
-        def read(name: str, chunk=chunk, count=count) -> np.ndarray:
+        def read(name: str, chunk=chunk) -> np.ndarray:
             values = np.asarray(ds[name].isel(time=chunk).data)
-            return values.reshape(count, *values.shape[2:])
+            return values.reshape(-1, *values.shape[2:])
 
-        def per_row(name: str, default, chunk=chunk, times=times, count=count) -> np.ndarray:
-            """A (time,) or (time, baseline) float variable, one value per row."""
+        def read_time(name: str, default: np.ndarray, chunk=chunk) -> np.ndarray:
+            """A (time,) or (time, baseline) float variable, one value per sample."""
             if name not in ds:
-                return np.repeat(np.broadcast_to(default, times.shape), nbase)
+                return default
             values = np.asarray(ds[name].isel(time=chunk).data, dtype=float)
-            return np.repeat(values, nbase) if values.ndim == 1 else values.reshape(count)
+            return np.repeat(values, nbase) if values.ndim == 1 else values.reshape(-1)
 
         uvw = read(part.uvw).astype(float, copy=False)
-        centroid = per_row("TIME_CENTROID", times)
-        exposure = per_row("EFFECTIVE_INTEGRATION_TIME", part.interval)
-        _refuse_missing_rows(part, uvw, centroid, exposure)
+        centroid = read_time("TIME_CENTROID", part.time[time_index])
+        exposure = read_time("EFFECTIVE_INTEGRATION_TIME", np.full(len(time_index), part.interval))
+        present = ~_absent(part, uvw, centroid, exposure)
+        if not present.any():
+            continue
+        if present.all():
+            present = slice(None)  # a view: the usual case makes no copies
+        time_index, baseline = time_index[present], baseline[present]
+        count = len(time_index)
 
-        shape = (count, nchan, ncorr)
-        flag = read(part.flag).astype(bool, copy=False) if part.flag else np.zeros(shape, bool)
-        spectrum = _weights(part, read(part.weight), flag) if part.weight else None
-        if spectrum is None:
-            spectrum = np.ones(shape, dtype=np.float32)
+        flag = (
+            read(part.flag)[present].astype(bool, copy=False)
+            if part.flag
+            else np.zeros((count, nchan, ncorr), bool)
+        )
+        spectrum = (
+            _weights(part, read(part.weight)[present], flag)
+            if part.weight
+            else np.ones((count, nchan, ncorr), dtype=np.float32)
+        )
         weight = _channel_mean(spectrum)
         sigma = np.zeros_like(weight)
         sigma[weight > 0] = 1.0 / np.sqrt(weight[weight > 0])
 
         columns = {
-            "TIME": np.repeat(times + MJD_UNIX_OFFSET, nbase),
-            "TIME_CENTROID": centroid + MJD_UNIX_OFFSET,
+            "TIME": part.time[time_index] + MJD_UNIX_OFFSET,
+            "TIME_CENTROID": centroid[present] + MJD_UNIX_OFFSET,
             "INTERVAL": np.full(count, part.interval),
-            "EXPOSURE": exposure,
-            "ANTENNA1": np.tile(part.antenna1, len(times)),
-            "ANTENNA2": np.tile(part.antenna2, len(times)),
-            "FIELD_ID": np.repeat(part.field_id[chunk], nbase),
-            "SCAN_NUMBER": np.repeat(part.scan_number[chunk], nbase),
-            "UVW": uvw,
+            "EXPOSURE": exposure[present],
+            "ANTENNA1": part.antenna1[baseline],
+            "ANTENNA2": part.antenna2[baseline],
+            "FIELD_ID": part.field_id[time_index],
+            "SCAN_NUMBER": part.scan_number[time_index],
+            "UVW": uvw[present],
             "FLAG": flag,
             "FLAG_ROW": flag.all(axis=(1, 2)),
             "WEIGHT": weight,
             "SIGMA": sigma,
-            **{column: read(name) for column, name in part.visibilities},
+            **{column: read(name)[present] for column, name in part.visibilities},
         }
         if weight_spectrum:
             columns["WEIGHT_SPECTRUM"] = spectrum
@@ -317,19 +350,31 @@ def _chunks(
         yield columns
 
 
-def _refuse_missing_rows(part: PartitionPlan, uvw, centroid, exposure) -> None:
-    """Refuse the NaN padding MSv4 uses where the MSv2 had no row.
+def _absent(part: PartitionPlan, uvw, centroid, exposure) -> np.ndarray:
+    """Which samples stand for rows the original MSv2 did not have.
 
-    MSv4 stores a full time x baseline grid. Writing the padding as rows
-    would give the MSv2 rows it never had, with NaN UVW.
+    MSv4 stores a full time x baseline grid, and xradio and xarray-ms both
+    fill the gaps with NaN UVW, TIME_CENTROID and EFFECTIVE_INTEGRATION_TIME.
+    A row needs none of the rest to be told apart, and the rest is no guide:
+    xradio leaves the padding unflagged, and visibilities or weights computed
+    after the export may have filled it in. A sample where only some of the
+    three are NaN is a real row with bad values, and is written as it is.
     """
-    bad = ~(np.isfinite(uvw).all(axis=1) & np.isfinite(centroid) & np.isfinite(exposure))
-    if bad.any():
+    per_row = [
+        name
+        for name in ("TIME_CENTROID", "EFFECTIVE_INTEGRATION_TIME")
+        if name in part.ds and part.ds[name].ndim == 2
+    ]
+    absent = np.isnan(uvw).all(axis=1)
+    if absent.any() and not per_row:
         raise ValueError(
-            f"MSv4 partition {part.label!r} has {int(bad.sum())} or more time/baseline samples "
-            "with no finite UVW, TIME_CENTROID or exposure. These are most likely rows missing "
-            "from the original MSv2, which this writer does not support yet"
+            f"MSv4 partition {part.label!r} has samples with NaN UVW and neither TIME_CENTROID "
+            "nor EFFECTIVE_INTEGRATION_TIME per baseline, so rows missing from the original "
+            "MSv2 cannot be told from real rows without UVW"
         )
+    for name in per_row:
+        absent &= np.isnan(centroid if name == "TIME_CENTROID" else exposure)
+    return absent
 
 
 def _weights(part: PartitionPlan, values: np.ndarray, flag: np.ndarray) -> np.ndarray:

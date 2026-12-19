@@ -65,8 +65,8 @@ def to_msv2(
 
     Visibilities that one MSv2 cannot represent are refused. Other content
     this writer does not carry, such as pointing data and custom columns, is
-    named in a logged warning. Partitions padded for rows the original MSv2
-    did not have are refused.
+    named in a logged warning. Samples that only pad the MSv4 grid, where the
+    original MSv2 had no row, are not written.
 
     Args:
         msv4: Source MSv4 Zarr processing set.

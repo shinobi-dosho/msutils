@@ -12,7 +12,7 @@ import os
 import numpy as np
 import pytest
 from msfactory import make_ms
-from msv4factory import T0, edit, make_partition, write_set
+from msv4factory import T0, edit, make_partition, pad, write_set
 
 from msutils import _msv4convert
 from msutils._msv4plan import build_plan
@@ -257,6 +257,46 @@ def test_flagged_nan_weights_do_not_spread_into_weight(tmp_path):
     assert not column(out, "SIGMA")[1].any()
 
 
+@pytest.mark.parametrize("flagged", [True, False], ids=["xarray-ms", "xradio"])
+@pytest.mark.parametrize("rowchunk", [1, None])
+def test_padding_is_not_written_as_rows(tmp_path, caplog, flagged, rowchunk):
+    # A scattered gap, and one whole time so that a chunk can be empty.
+    part = pad(make_partition(), (0, 1), (2, 0), (2, 1), (2, 2), flagged=flagged)
+    with caplog.at_level(logging.INFO, logger="msutils"):
+        out = convert(tmp_path, options={"rowchunk": rowchunk}, p0=part)
+
+    kept = [0, 2, 3, 4, 5]
+    ds = part.ds
+    np.testing.assert_array_equal(column(out, "ANTENNA1"), [0, 1, 0, 0, 1])
+    np.testing.assert_array_equal(column(out, "ANTENNA2"), [1, 2, 1, 2, 2])
+    np.testing.assert_array_equal(column(out, "TIME") - MJD - T0, [0, 0, 8, 8, 8])
+    for name, variable in (("DATA", "VISIBILITY"), ("FLAG", "FLAG"), ("WEIGHT_SPECTRUM", "WEIGHT")):
+        values = ds[variable].values.reshape(9, 4, 4)[kept]
+        np.testing.assert_array_equal(column(out, name), values)
+    np.testing.assert_array_equal(column(out, "UVW"), ds.UVW.values.reshape(9, 3)[kept])
+    assert "wrote 5 rows; 4 of 9 samples are padding" in caplog.text
+
+
+def test_padding_is_recognised_after_its_visibilities_were_filled_in(tmp_path):
+    """A model predicted on the MSv4 grid has no gaps, and adds no rows."""
+    part = pad(make_partition(groups=("base", "model")), (1, 1))
+    filled = part.ds.VISIBILITY_MODEL.fillna(1.0).astype(np.complex64)
+    out = convert(tmp_path, p0=edit(part, VISIBILITY_MODEL=filled))
+    assert len(column(out, "TIME")) == 8
+
+
+@pytest.mark.parametrize("finite", ["UVW", "TIME_CENTROID", "EFFECTIVE_INTEGRATION_TIME"])
+def test_a_real_row_with_nan_values_is_kept(tmp_path, finite):
+    """Padding is NaN in all three; a row missing only some of them is real."""
+    part = pad(make_partition(), (1, 1))
+    values = part.ds[finite].values.copy()
+    values[1, 1] = 5.0
+    out = convert(tmp_path, p0=edit(part, **{finite: (part.ds[finite].dims, values)}))
+    uvw = column(out, "UVW")
+    assert len(uvw) == 9
+    assert np.isfinite(uvw[4]).all() == (finite == "UVW")
+
+
 def test_omitted_content_is_named_in_a_warning(tmp_path, caplog):
     part = make_partition()
     part = edit(part, TRUE_DATA=part.ds.VISIBILITY)
@@ -270,8 +310,8 @@ def test_omitted_content_is_named_in_a_warning(tmp_path, caplog):
 # what is refused
 
 
-def _without_rows(part):
-    """The padding both exporters use for rows the MSv2 did not have."""
+def _nan_uvw(part):
+    """NaN UVW with no TIME_CENTROID or exposure to say whether it is padding."""
     uvw = part.ds.UVW.values.copy()
     uvw[1, 2] = np.nan
     return edit(part, UVW=(part.ds.UVW.dims, uvw, part.ds.UVW.attrs))
@@ -317,7 +357,11 @@ REFUSED = {
     "text scan name": (lambda: make_partition(scan="first"), "not an integer"),
     "Stokes": (lambda: make_partition(labels=("I", "Q")), "feed-receptor"),
     "unknown frame": (lambda: make_partition(direction_frame="cirs"), "direction frame"),
-    "missing rows": (lambda: _without_rows(make_partition()), "rows missing"),
+    "ambiguous gaps": (lambda: _nan_uvw(make_partition()), "cannot be told"),
+    "only padding": (
+        lambda: pad(make_partition(ntime=1), (0, 0), (0, 1), (0, 2)),
+        "only padding",
+    ),
     "unflagged NaN weight": (
         lambda: edit(p := make_partition(), WEIGHT=p.ds.WEIGHT * np.nan, FLAG=p.ds.FLAG & False),
         "weights",
@@ -514,21 +558,34 @@ def test_rows_that_do_not_read_back_are_not_published(tmp_path, monkeypatch):
 
 
 # --------------------------------------------------------------------------
-# a round trip through xarray-ms (test_msv4.py has xradio's)
+# round trips through both exporters
 
 
-def test_round_trip_through_xarray_ms(tmp_path):
+def _export_xarray_ms(ms, out):
     pytest.importorskip("xarray_ms", reason="xarray-ms not installed (msutils[xarray-ms])")
     import xarray
 
-    original = make_ms(tmp_path / "in.ms", add_weight_spectrum=True)
-    source = str(tmp_path / "state.zarr")
     # One partition per spectral window, so each holds several fields.
-    tree = xarray.open_datatree(
-        original, engine="xarray-ms:msv2", partition_schema=["DATA_DESC_ID"]
-    )
-    tree.to_zarr(source, consolidated=False)
+    tree = xarray.open_datatree(ms, engine="xarray-ms:msv2", partition_schema=["DATA_DESC_ID"])
+    tree.to_zarr(out, consolidated=False)
     tree.close()
+
+
+def _export_xradio(ms, out):
+    pytest.importorskip("xradio", reason="xradio not installed (msutils[convert])")
+    from msutils.convert import to_msv4
+
+    to_msv4(ms, out)
+
+
+@pytest.mark.parametrize("missing", [[], [3, 40, 41, 100]], ids=["complete", "missing rows"])
+@pytest.mark.parametrize("export", [_export_xarray_ms, _export_xradio])
+def test_round_trip(tmp_path, export, missing):
+    original = make_ms(tmp_path / "in.ms", add_weight_spectrum=True)
+    with open_table(original, readonly=False) as tab:
+        tab.removerows(missing)
+    source = str(tmp_path / "state.zarr")
+    export(original, source)
     restored = str(tmp_path / "out.ms")
     to_msv2(source, restored)
 
@@ -540,5 +597,6 @@ def test_round_trip_through_xarray_ms(tmp_path):
         return {"centre": centre[order], **{n: column(path, n)[order] for n in names}}
 
     before, after = rows(original), rows(restored)
+    assert len(before["TIME"]) == 216 - len(missing)
     for name in before:
         np.testing.assert_array_equal(after[name], before[name], err_msg=name)

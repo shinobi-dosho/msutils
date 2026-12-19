@@ -183,6 +183,25 @@ def edit(tree, **variables):
     return tree
 
 
+def pad(tree, *samples, flagged=True):
+    """Make ``(time, baseline)`` samples look like rows the MSv2 did not have.
+
+    Both exporters fill them with NaN. xarray-ms flags them, xradio does not.
+    """
+    ds = tree.ds
+    grid = ("time", "baseline_id")
+    shape = (ds.sizes["time"], ds.sizes["baseline_id"])
+    variables = {
+        "TIME_CENTROID": (grid, np.repeat(ds.time.values[:, None], shape[1], axis=1)),
+        "EFFECTIVE_INTEGRATION_TIME": (grid, np.full(shape, 8.0)),
+        **{name: (ds[name].dims, ds[name].values.copy(), ds[name].attrs) for name in ds.data_vars},
+    }
+    for time, baseline in samples:
+        for name, (_, values, *_) in variables.items():
+            values[time, baseline] = flagged if name == "FLAG" else np.nan
+    return edit(tree, **variables)
+
+
 def write_set(path, **partitions):
     """Store partitions as a processing set at ``path`` and return the path."""
     path.mkdir()
