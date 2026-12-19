@@ -10,6 +10,29 @@
   logical IDs are unchanged. arcae 0.5.8 or later is also what xarray-ms has
   required since 0.5.13, so the extras can be installed alongside its
   correction for baselines stored as `ANTENNA1 > ANTENNA2` (0.5.14).
+- `to_msv2()` in its default `mapped` mode, and `msutils materialize`, use a
+  new writer built on arcae. They now need the new `materialize` extra instead
+  of `msv4`. Bulk columns are tiled, and every value is read back with
+  python-casacore before the table is published.
+- `to_msv2()` writes the `corrected` and `model` data groups as
+  `CORRECTED_DATA` and `MODEL_DATA` instead of refusing them.
+- `to_msv2()` logs a warning naming the MSv4 content it leaves out, such as
+  pointing data and custom columns.
+- `to_msv2()` refuses a partition padded for rows missing from the original
+  MSv2. It used to write the padding as rows with NaN `UVW`.
+- `rowchunk` now defaults to at most 64 time samples, and fewer for wide
+  partitions, so that one block of visibilities stays near 256 MiB.
+
+### Fixed
+
+- `to_msv2()` gave every field in a partition the phase centre of the first
+  one. Partitions holding several fields, which xarray-ms can produce, came
+  back with wrong `FIELD::PHASE_DIR` values.
+- `to_msv2(overwrite=True)` deleted the existing table before writing the new
+  one. It is now replaced only once the new table is complete and checked.
+- `to_msv2()` merged all observations and processors into ID 0, set feed
+  receptor angles to zero, dropped the sign of descending channel widths and
+  lost uneven ones, and labelled GEO frequencies TOPO.
 
 ## 3.2.0
 

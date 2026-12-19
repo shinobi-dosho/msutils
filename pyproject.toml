@@ -77,6 +77,13 @@ exact-native = [
     "arcae==0.5.9",
     "msutils[msv4]",
 ]
+# msutils.convert.to_msv2 (`msutils materialize`): writing MSv4 -> MSv2. A range
+# rather than a pin: every value written is read back with python-casacore, and
+# 0.5.9 is the oldest release this was verified with.
+materialize = [
+    "arcae>=0.5.9,<0.6",
+    "msutils[msv4]",
+]
 # msutils.convert: writing MSv2 -> MSv4 processing sets.
 #
 # `ipython` is not ours: xradio pulls in `toolviper`, whose
@@ -90,7 +97,7 @@ convert = [
     "ipython",
 ]
 all = [
-    "msutils[plots,average,gains,msv4,xarray-ms,reconstruction,exact-native,convert]",
+    "msutils[plots,average,gains,msv4,xarray-ms,reconstruction,exact-native,materialize,convert]",
 ]
 
 [dependency-groups]

@@ -66,7 +66,7 @@ src/msutils/
   flags.py         flag version backup/restore
   flagstats.py     TaQL flag statistics (+ _flagrender.py, _flagplot.py)
   diagnostics.py   du(), check(), taql()
-  convert.py       MSv4 conversion (+ _msv4convert.py, _native_preservation.py)
+  convert.py       MSv4 conversion (+ _msv4plan.py, _msv4convert.py, _native_preservation.py)
   logical.py       msutils-logical-hash/v1
   _tables.py       open_table / query / closing_table
   _compat.py       the deprecated summary()

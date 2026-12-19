@@ -5,7 +5,8 @@ A thin wrapper over :func:`xradio.measurement_set.convert_msv2_to_processing_set
 overwrite handling, and returning an :class:`~msutils.info.MSInfo` for the
 result so the output can be inspected with the same code as the input.
 
-The mapped writer uses MSv4 arrays and derives MSv2 row weights. The opt-in
+The mapped writer fills an MSv2 from the MSv4 arrays and derives MSv2 row
+weights; it needs ``msutils[materialize]``. The opt-in
 exact-native writer restores a data-only native preservation bundle (schema
 ``msutils-native-preservation/v2``: a manifest plus a Zarr v3 payload) that
 is bound to the MSv4 tree by its :func:`~msutils.logical_id`, so a lossless
@@ -58,21 +59,27 @@ def to_msv2(
 ) -> MSInfo:
     """Materialise a mapped MSv2 or restore a native preservation bundle.
 
-    This supports correlated-interferometer processing sets.  MSv4 content
-    with no MSv2 equivalent is rejected rather than being silently omitted.
-    It needs the ``msv4`` extra (plain xarray + zarr), not xradio or
-    xarray-ms.
+    This supports correlated-interferometer processing sets exported by
+    xradio or xarray-ms, and needs neither installed. Mapped mode needs the
+    ``materialize`` extra (arcae, xarray, zarr).
+
+    Visibilities that one MSv2 cannot represent are refused. Other content
+    this writer does not carry, such as pointing data and custom columns, is
+    named in a logged warning. Partitions padded for rows the original MSv2
+    did not have are refused.
 
     Args:
         msv4: Source MSv4 Zarr processing set.
         outpath: New MSv2 table to create.
-        overwrite: Replace a pre-existing destination.
+        overwrite: Replace a pre-existing destination. It stays in place
+            until the new table is complete and verified.
         weight_spectrum: In mapped mode, write MSv4's per-channel weights as
             ``WEIGHT_SPECTRUM`` (default true). MSv2 ``WEIGHT`` is always the
-            channel mean. Not accepted in exact mode, even when explicitly
+            mean over channels with a finite weight. Not accepted in exact mode, even when explicitly
             set to its mapped default.
         rowchunk: In mapped mode, time samples loaded from each partition at
-            a time (default 64). Not accepted in exact mode, even when
+            a time. The default is 64, or fewer when that would exceed about
+            256 MiB of visibilities. Not accepted in exact mode, even when
             explicitly set to its mapped default.
         fidelity: ``"mapped"`` retains the MSv4 array conversion, including
             its derived channel-mean ``WEIGHT`` and ``SIGMA``.  Use
@@ -114,7 +121,6 @@ def to_msv2(
             "preservation and expected_native_logical_id require fidelity='exact-native-v1'"
         )
     weight_spectrum = True if weight_spectrum is None else weight_spectrum
-    rowchunk = 64 if rowchunk is None else rowchunk
     from ._msv4convert import to_msv2 as materialise
 
     return materialise(

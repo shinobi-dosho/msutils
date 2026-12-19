@@ -78,10 +78,39 @@ inspected with the same code as the input.
 Materialising MSv2
 -------------------
 
-``to_msv2(msv4, outpath)`` uses the mapped MSv4 schema. It retains the
-existing convention: MSv2 ``WEIGHT`` is the per-channel mean, and ``SIGMA``
-is derived from that mean. It cannot restore native rows, subtables, column
-descriptors or keywords that an MSv4 export omitted.
+.. code-block:: console
+
+    $ msutils materialize obs.zarr obs.ms
+
+``to_msv2(msv4, outpath)`` (the ``materialize`` extra) writes an MSv2 from the
+MSv4 arrays. It reads processing sets exported by xradio or by xarray-ms, and
+needs neither installed.
+
+* **Visibilities.** The ``base``, ``corrected`` and ``model`` data groups
+  become ``DATA``, ``CORRECTED_DATA`` and ``MODEL_DATA``. Any other group is
+  refused, as is a group with its own flags, weights, UVW or field, because an
+  MSv2 row has only one of each.
+* **Weights.** MSv4 weights become ``WEIGHT_SPECTRUM``. ``WEIGHT`` is their
+  mean over the channels where they are finite, and ``SIGMA`` is
+  ``1/sqrt(WEIGHT)``, or zero where the weight is zero.
+* **Ids.** MSv4 has no row ids, so subtable rows are rebuilt from content and
+  numbered in observing order. Rows are shared only when all their values are
+  equal. Ids may therefore differ from the original MSv2's, and subtable rows
+  no visibility refers to are gone.
+* **Missing rows.** MSv4 stores a full time by baseline grid and pads what the
+  MSv2 did not have. Padded partitions are refused for now, and so are
+  partitions with mixed integration times where the export says so.
+
+The table is written to a private directory beside ``outpath``, every ``MAIN``
+value is read back with python-casacore, and the table is then renamed into
+place. A refusal or failure leaves an existing ``outpath`` as it was, even with
+``overwrite``, so there must be room for both tables.
+
+Other content, such as pointing, weather and custom columns, is left out and
+named in a logged warning. What the *export* dropped cannot be recovered
+either. xradio, for instance, adds an index to field and spectral window names,
+records one channel width and one integration time per partition, and drops
+custom columns.
 
 For exact native restoration, capture a preservation bundle while the source
 MSv2 still exists, then keep it with the exported Zarr state::

@@ -556,7 +556,7 @@ def convert(ms, outpath, partitions, no_pointing, overwrite):
     "--rowchunk",
     type=click.IntRange(min=1),
     default=None,
-    help="Mapped fidelity only: time samples per chunk (default: 64).",
+    help="Mapped fidelity only: time samples per chunk (default: up to 64).",
 )
 @click.option(
     "--fidelity",
@@ -573,11 +573,11 @@ def convert(ms, outpath, partitions, no_pointing, overwrite):
 def materialize(msv4, outpath, no_weight_spectrum, rowchunk, fidelity, preservation, overwrite):
     """Materialise MSv4 Zarr at MSV4 as a fresh MSv2 at OUTPATH.
 
-    Mapped fidelity needs the 'msv4' extra (xarray + zarr). Exact-native-v1
+    Mapped fidelity needs the 'materialize' extra (arcae + xarray + zarr) and
+    warns about content it leaves out, such as pointing data. Exact-native-v1
     needs 'exact-native' (pinned arcae) and --preservation, a bundle from
     capture_native_preservation (schema msutils-native-preservation/v2; older
-    bundles are refused). Unsupported content is rejected rather than
-    silently omitted.
+    bundles are refused). Visibilities MSv2 cannot represent are refused.
     """
     from .convert import to_msv2
 

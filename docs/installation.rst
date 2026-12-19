@@ -49,6 +49,9 @@ needs it:
    * - ``convert``
      - xradio
      - writing MSv2 → MSv4
+   * - ``materialize``
+     - arcae (0.5.9 or newer), xarray, zarr
+     - writing MSv4 → MSv2 with :func:`~msutils.to_msv2`
    * - ``exact-native``
      - arcae 0.5.9, xarray, zarr
      - bounded exact-native MSv4/Zarr → MSv2 restoration with a v2 preservation
