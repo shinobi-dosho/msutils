@@ -27,6 +27,10 @@
 - New preservation bundles use schema `msutils-native-preservation/v3`, which
   msutils 3.2.0 and earlier refuse. Schema v2 bundles are still read. Native
   logical IDs are unchanged.
+- `to_msv4()` and `msutils convert` store visibilities in chunks of at most
+  about 0.25 GiB instead of one chunk per partition. Chunks above 2 GiB could
+  not be hashed or paired with a preservation bundle. `main_chunksize` still
+  overrides it.
 - `to_msv2()` in its default `mapped` mode, and `msutils materialize`, use a
   new writer built on arcae. They now need the new `materialize` extra instead
   of `msv4`. Bulk columns are tiled, and every value is read back with

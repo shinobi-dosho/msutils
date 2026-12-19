@@ -75,6 +75,17 @@ extra), validates its arguments, refuses to clobber an existing output, and
 returns an :class:`~msutils.MSInfo` for the result so the output can be
 inspected with the same code as the input.
 
+Visibilities are stored in chunks of at most about 0.25 GiB. xradio's own
+default is one chunk per partition, which for a long observation passes the
+2 GiB that :func:`msutils.logical_id` and native preservation accept. Pass
+``main_chunksize`` to ``to_msv4`` to choose otherwise. Chunking does not affect
+the logical ID.
+
+Chunks do not limit the memory conversion needs, because xradio loads each
+partition whole. For a large MS, split it further, for example by scan::
+
+    $ msutils convert obs.ms obs.zarr --partition SCAN_NUMBER
+
 Materialising MSv2
 -------------------
 

@@ -82,6 +82,53 @@ def test_convert_rejects_unknown_partition_key(base_ms, tmp_path):
         to_msv4(base_ms, str(tmp_path / "x.zarr"), partition_scheme=["NOT_A_COLUMN"])
 
 
+@pytest.mark.parametrize(
+    ("kwargs", "expected"),
+    [({}, 0.25), ({"main_chunksize": None}, None), ({"main_chunksize": {"time": 1}}, {"time": 1})],
+)
+def test_convert_bounds_chunks_unless_told_otherwise(
+    base_ms, tmp_path, monkeypatch, kwargs, expected
+):
+    from msutils.convert import to_msv4
+
+    seen = {}
+    convert = xradio.convert_msv2_to_processing_set
+
+    def spy(**arguments):
+        seen.update(arguments)
+        return convert(**arguments)
+
+    monkeypatch.setattr(xradio, "convert_msv2_to_processing_set", spy)
+    to_msv4(base_ms, str(tmp_path / "out.zarr"), with_pointing=False, **kwargs)
+    assert seen["main_chunksize"] == expected
+
+
+def test_default_chunk_size_splits_a_larger_partition(base_ms, tmp_path, monkeypatch):
+    """A float ``main_chunksize`` is xradio's feature; check it bounds what is stored."""
+    import math
+
+    import numpy as np
+    import zarr
+
+    from msutils import convert
+
+    def visibilities(name):
+        out = str(tmp_path / name)
+        convert.to_msv4(base_ms, out, with_pointing=False)
+        nodes = zarr.open_group(out, mode="r").members(max_depth=None)
+        return {path: node for path, node in nodes if path.endswith("/VISIBILITY")}
+
+    whole = visibilities("whole.zarr")
+    assert all(node.chunks == node.shape for node in whole.values())
+    limit = min(node.nbytes for node in whole.values()) // 4
+    monkeypatch.setattr(convert, "_MAIN_CHUNK_GIB", limit / 2**30)
+    split = visibilities("split.zarr")
+    assert split.keys() == whole.keys()
+    for path, node in split.items():
+        assert math.prod(node.chunks) * node.dtype.itemsize <= limit
+        np.testing.assert_array_equal(node[:], whole[path][:])
+
+
 def test_materialize_round_trips_metadata(v2, materialized):
     import numpy as np
 

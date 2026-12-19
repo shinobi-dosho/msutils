@@ -45,6 +45,12 @@ LOGGER = logging.getLogger(__name__)
 #: window, polarization setup and observation mode; these subdivide further.
 PARTITION_KEYS = ("FIELD_ID", "SCAN_NUMBER", "STATE_ID", "ANTENNA1")
 
+#: Default ``main_chunksize`` for xradio, in GiB of visibilities. Without one
+#: xradio writes each partition as a single chunk, which for a long scan passes
+#: the 2 GiB that :func:`~msutils.logical_id` and preservation accept. xradio
+#: assumes 8-byte visibilities when sizing, so this leaves room for 16-byte ones.
+_MAIN_CHUNK_GIB = 0.25
+
 
 def to_msv2(
     msv4: str,
@@ -239,7 +245,13 @@ def to_msv4(
         with_pointing: Carry the POINTING subtable across. Turning this off
             is worthwhile when POINTING is large and unused.
         storage_backend: ``"zarr"`` (default) or ``"netcdf"``.
-        kwargs: Passed through to xradio unchanged.
+        kwargs: Passed through to xradio unchanged. ``main_chunksize``
+            defaults to 0.25 GiB of visibilities per chunk. Pass a dict of
+            sizes, such as ``{"time": 64}``, to choose the chunks yourself,
+            or ``None`` for one chunk per partition; a chunk above 2 GiB
+            cannot be hashed or paired with a preservation bundle. Chunks do
+            not limit memory: xradio loads each partition whole, so split a
+            large MS with ``partition_scheme``.
 
     Returns:
         An :class:`~msutils.info.MSInfo` describing the converted set.
@@ -268,6 +280,7 @@ def to_msv4(
     LOGGER.info(
         "Converting %s -> %s (MSv4, partition_scheme=%s)", msname, outpath, scheme or "default"
     )
+    kwargs.setdefault("main_chunksize", _MAIN_CHUNK_GIB)
     convert_msv2_to_processing_set(
         in_file=str(msname),
         out_file=str(outpath),
