@@ -156,6 +156,10 @@ def capture_native_preservation(
     (:func:`native_logical_id`) -- and is read back and re-hashed before it
     is published. Needs ``msutils[msv4]`` (zarr).
 
+    Files inside the MS that none of its tables reference, such as images left
+    by a calibration task, are not captured. The manifest lists them under
+    ``not_preserved``, and a warning names them here and when restoring.
+
     Args:
         source_ms: The native MSv2 the MSv4 tree was exported from.
         msv4: The MSv4 Zarr v3 tree to bind the bundle to.

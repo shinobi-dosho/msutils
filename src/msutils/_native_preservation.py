@@ -49,7 +49,7 @@ import os
 import re
 import shutil
 import tempfile
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass
 from itertools import zip_longest
@@ -90,10 +90,12 @@ NATIVE_MODEL_V2 = "msutils-native-model/v2"
 PROFILE_V3 = "fixed-shape-defined-or-empty/v3"
 NATIVE_MODEL_V3 = "msutils-native-model/v3"
 _SCHEMA_V1 = "msutils-native-preservation/v1"
-#: Still read. It lacks ``keyword_types``.
+#: Still read. It lacks ``keyword_types`` and ``not_preserved``.
 _SCHEMA_V2 = "msutils-native-preservation/v2"
 _PAYLOAD = "native.zarr"
 _MANAGER_TYPES = {"StandardStMan", "IncrementalStMan", "TiledColumnStMan", "TiledShapeStMan"}
+#: Files casacore itself writes into a table directory.
+_TABLE_FILE = re.compile(r"table\.(?:dat|info|lock|mf|mfh5|f\d+\w*)\Z")
 _IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
 _SHA256 = re.compile(r"[0-9a-f]{64}\Z")
 _MAX_MANIFEST_BYTES = 64 * 1024 * 1024
@@ -116,6 +118,7 @@ _MANIFEST_KEYS = {
     "tables",
     "coverage",
     "created_by",
+    "not_preserved",
 }
 _COLUMN_KEYS = {"name", "defined", "shape", "dtype", "digest"}
 _TABLE_KEYS = {
@@ -264,6 +267,38 @@ def _source_state(root: Path) -> list[tuple[str, int, str]]:
         if path.is_file():
             state.append((path.relative_to(root).as_posix(), path.stat().st_size, _hash_file(path)))
     return state
+
+
+def _not_preserved(
+    state: list[tuple[str, int, str]], table_ids: Iterable[str]
+) -> list[dict[str, Any]]:
+    """Files of the source that belong to no table in the closure, so are not in the bundle.
+
+    Each entry is a file or a whole directory directly inside a table's directory.
+    """
+    subtables = set(table_ids) - {"MAIN"}
+    found: dict[str, dict[str, Any]] = {}
+    for path, size, _ in state:
+        parts = path.split("/")
+        owner = parts[:1] if len(parts) > 1 and parts[0] in subtables else []
+        inside = parts[len(owner) :]
+        if len(inside) == 1 and _TABLE_FILE.match(inside[0]):
+            continue
+        name = "/".join((*owner, inside[0]))
+        entry = found.setdefault(name, {"path": name, "files": 0, "bytes": 0})
+        entry["files"] += 1
+        entry["bytes"] += size
+    return [found[name] for name in sorted(found)]
+
+
+def _warn_not_preserved(entries: Sequence[dict[str, Any]], message: str, subject: object) -> None:
+    if not entries:
+        return
+    shown = ", ".join(repr(entry["path"]) for entry in entries[:10])
+    more = f" and {len(entries) - 10} more" if len(entries) > 10 else ""
+    LOGGER.warning(
+        message, subject, sum(entry["bytes"] for entry in entries) / 1e6, f"{shown}{more}"
+    )
 
 
 def _manager_identity(managers: dict[str, Any], model: str = NATIVE_MODEL) -> dict[str, Any]:
@@ -1648,7 +1683,8 @@ def capture_native_preservation(
 
     The bundle is a new directory; neither source is changed.  A refusal
     leaves no bundle.  Every supported native component has one preservation
-    entry, including empty subtables and all-undefined columns.
+    entry, including empty subtables and all-undefined columns.  Files that no
+    table references are not preserved; the manifest and a warning name them.
     """
     if semantic_filters is not None and (
         not isinstance(semantic_filters, str)
@@ -1724,6 +1760,7 @@ def capture_native_preservation(
                     for component in sorted(components)
                 ],
                 "created_by": _created_by(),
+                "not_preserved": _not_preserved(predecessor, paths),
             }
             manifest_bytes = _json_bytes(manifest) + b"\n"
             if len(manifest_bytes) > _MAX_MANIFEST_BYTES:
@@ -1735,6 +1772,12 @@ def capture_native_preservation(
         except BaseException:
             shutil.rmtree(stage, ignore_errors=True)
             raise
+    _warn_not_preserved(
+        manifest["not_preserved"],
+        "%s holds files that none of its tables reference (%.1f MB). They are not in the bundle, "
+        "and a restored MS will lack them: %s",
+        source,
+    )
     return destination
 
 
@@ -1757,6 +1800,8 @@ class ReconstructionPlan:
     column_digests: Mapping[tuple[str, str], str]
     profile: str = PROFILE
     native_model: str = NATIVE_MODEL
+    #: Source files the bundle does not hold; empty for schema v2, which did not record them.
+    not_preserved: tuple[dict[str, Any], ...] = ()
 
 
 def plan_reconstruction(msv4: str | os.PathLike, bundle: str | os.PathLike) -> ReconstructionPlan:
@@ -1831,10 +1876,20 @@ def _check_manifest_header(manifest: dict[str, Any], root: Path) -> None:
             "bundle-extra-entry",
             f"bundle must hold exactly manifest.json and a {_PAYLOAD} directory, found {entries}",
         )
-    if set(manifest) != _MANIFEST_KEYS:
+    keys = _MANIFEST_KEYS if manifest["schema"] == SCHEMA else _MANIFEST_KEYS - {"not_preserved"}
+    if set(manifest) != keys:
         raise NativePreservationRefusal(
-            "bundle-manifest", f"manifest keys differ: {sorted(set(manifest) ^ _MANIFEST_KEYS)}"
+            "bundle-manifest", f"manifest keys differ: {sorted(set(manifest) ^ keys)}"
         )
+    entries = manifest.get("not_preserved", [])
+    if not isinstance(entries, list) or any(
+        not isinstance(entry, dict)
+        or set(entry) != {"path", "files", "bytes"}
+        or not isinstance(entry["path"], str)
+        or any(type(entry[key]) is not int or entry[key] < 0 for key in ("files", "bytes"))
+        for entry in entries
+    ):
+        raise NativePreservationRefusal("bundle-manifest", "invalid not_preserved record")
     ids = (
         manifest["msv4"].get("logical_id") if isinstance(manifest["msv4"], dict) else None,
         manifest["payload"].get("logical_id") if isinstance(manifest["payload"], dict) else None,
@@ -2109,6 +2164,7 @@ def _plan_reconstruction(msv4: str | os.PathLike, bundle: str | os.PathLike) -> 
         profile=manifest["profile"],
         native_model=manifest["native_model"],
         column_digests=MappingProxyType(digests),
+        not_preserved=tuple(manifest.get("not_preserved", ())),
     )
 
 
@@ -2551,6 +2607,12 @@ def materialize_exact_native(
             "native-id-mismatch",
             f"bundle restores {plan.native_logical_id}, expected {expected_native_logical_id}",
         )
+    _warn_not_preserved(
+        plan.not_preserved,
+        "The MS captured in %s held files that none of its tables reference (%.1f MB). The bundle "
+        "does not hold them, so the restored MS lacks them: %s",
+        preservation,
+    )
     untyped = [name for item in plan.tables for name in _untyped_keywords(item)]
     if untyped:
         LOGGER.warning(

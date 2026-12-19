@@ -275,6 +275,19 @@ A schema-v2 bundle has no such record. It still restores, with the widest type
 as before, and a logged warning names the keywords affected. Recapture it from
 the source MS to keep their types.
 
+Files no table references
+~~~~~~~~~~~~~~~~~~~~~~~~~
+
+A bundle holds MAIN and the subtables its keywords reference. An MS directory
+can hold more: CASA, for example, leaves ionosphere images there
+(``.IGS_TEC.im``). Such files are not part of the MS as casacore reads it. They
+are not captured, and no logical ID covers them.
+
+Capture lists them under ``not_preserved`` in the manifest, each with its path,
+number of files and size, and logs a warning. Restoring logs it again, because
+the new MS will lack them. Copy them separately if you need them. A schema-v2
+bundle has no such list, so nothing is reported for it.
+
 Binding by logical identity
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
@@ -421,7 +434,8 @@ Bundle versions
 ~~~~~~~~~~~~~~~
 
 Capture writes schema ``msutils-native-preservation/v3``. Schema v2, written by
-msutils 3.1.0 and 3.2.0, lacks the types of scalar keywords and is still read.
+msutils 3.1.0 and 3.2.0, lacks the types of scalar keywords and the list of
+files not preserved, and is still read.
 Those releases refuse a v3 bundle with ``bundle-version``.
 
 Bundles written by pre-release ``main`` (schema

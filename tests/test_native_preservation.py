@@ -2587,6 +2587,7 @@ def test_schema_v2_bundle_restores_and_names_its_untyped_keywords(
     manifest["schema"] = "msutils-native-preservation/v2"
     for item in manifest["tables"]:
         del item["keyword_types"]
+    del manifest["not_preserved"]
     _write_manifest(bundle, manifest)
     assert verify_native_preservation(state, bundle).native_logical_id == native_logical_id(source)
     assert not caplog.records
@@ -2599,11 +2600,8 @@ def test_schema_v2_bundle_restores_and_names_its_untyped_keywords(
     assert "    MS_VERSION: Double 2" in _shown_keywords(target)
     assert native_logical_id(target) == manifest["native_logical_id"]
     # Neither schema accepts the other's table records.
-    for schema, tables in (
-        ("msutils-native-preservation/v2", current["tables"]),
-        ("msutils-native-preservation/v3", manifest["tables"]),
-    ):
-        _write_manifest(bundle, dict(current, schema=schema, tables=tables))
+    for header, tables in ((manifest, current["tables"]), (current, manifest["tables"])):
+        _write_manifest(bundle, dict(header, tables=tables))
         refusal = _refusal("bundle-table", plan_reconstruction, state, bundle)
         assert "keyword_types" in refusal.reason
 
@@ -2709,3 +2707,94 @@ def test_unreadable_keyword_types_refuse_capture_but_not_identity(
     assert named in refusal.reason
     assert not (tmp_path / "bundle").exists()
     assert native_logical_id(source) == expected
+
+
+# --------------------------------------------------------------------------
+# Files no table references
+
+
+def _add_unreferenced(source):
+    """Leave behind what real MSs hold: a casacore image, loose files, a detached subtable."""
+    with table(str(source / ".TEC.im"), maketabdesc([makescacoldesc("A", 0)]), nrow=3, ack=False):
+        pass
+    (source / ".TEC.im" / "logtable").mkdir()
+    (source / ".TEC.im" / "logtable" / "table.dat").write_bytes(b"x" * 10)
+    (source / "notes.txt").write_bytes(b"12345")
+    (source / "table.notes").write_bytes(b"1")
+    (source / "ANTENNA" / "backup").mkdir()
+    (source / "ANTENNA" / "backup" / "table.dat").write_bytes(b"1234567")
+
+
+def test_unreferenced_files_are_recorded_and_named(zarr_lib, arcae, tmp_path, caplog):
+    source, state = _source(tmp_path)
+    plain = capture_native_preservation(source, state, tmp_path / "plain")
+    assert _manifest(plain)["not_preserved"] == []
+    assert not caplog.records
+    native_id = native_logical_id(source)
+    _add_unreferenced(source)
+    assert native_logical_id(source) == native_id
+
+    bundle = capture_native_preservation(source, state, tmp_path / "bundle")
+    entries = {entry["path"]: entry for entry in _manifest(bundle)["not_preserved"]}
+    names = [".TEC.im", "ANTENNA/backup", "notes.txt", "table.notes"]
+    assert list(entries) == names
+    assert entries["notes.txt"] == {"path": "notes.txt", "files": 1, "bytes": 5}
+    assert entries["ANTENNA/backup"] == {"path": "ANTENNA/backup", "files": 1, "bytes": 7}
+    image = [path for path in (source / ".TEC.im").rglob("*") if path.is_file()]
+    assert entries[".TEC.im"]["files"] == len(image)
+    assert entries[".TEC.im"]["bytes"] == sum(path.stat().st_size for path in image)
+    (record,) = caplog.records
+    assert all(repr(name) in record.getMessage() for name in names)
+
+    caplog.clear()
+    target = tmp_path / "target.ms"
+    materialize_exact_native(state, target, bundle)
+    (record,) = caplog.records
+    assert all(repr(name) in record.getMessage() for name in names)
+    assert not any((target / name).exists() for name in names)
+
+
+def test_files_casacore_writes_are_not_reported(tmp_path):
+    """Tiled, indirect-array and shared-manager files all belong to their table."""
+    source = _ms(tmp_path, ntime=3)
+    with table(str(source), readonly=False, ack=False) as tab:
+        tab.addcols(
+            makearrcoldesc("TILED", 0.0, ndim=2, valuetype="float"),
+            dminfo={
+                "TYPE": "TiledShapeStMan",
+                "NAME": "tiled",
+                "SPEC": {"DEFAULTTILESHAPE": np.asarray([2, 2, 1], dtype=np.int32)},
+            },
+        )
+        tab.putcol("TILED", np.zeros((tab.nrows(), 2, 2), dtype=np.float32))
+    names = {path.name for path in source.rglob("table.f*")}
+    assert any("_TSM" in name for name in names) and any(name.endswith("i") for name in names)
+    state = native._source_state(source)
+    assert native._not_preserved(state, native._closure(source)) == []
+
+
+def test_long_lists_of_unreferenced_files_are_shortened(tmp_path, caplog):
+    entries = [{"path": f"f{index:02d}", "files": 1, "bytes": 10**6} for index in range(12)]
+    native._warn_not_preserved(entries, "%s %.1f %s", "ms")
+    (record,) = caplog.records
+    message = record.getMessage()
+    assert message.startswith("ms 12.0 'f00'") and message.endswith("'f09' and 2 more")
+
+
+@pytest.mark.parametrize(
+    "entries",
+    [
+        None,
+        {},
+        ["notes.txt"],
+        [{"path": "notes.txt", "files": 1}],
+        [{"path": 1, "files": 1, "bytes": 1}],
+        [{"path": "notes.txt", "files": True, "bytes": 1}],
+        [{"path": "notes.txt", "files": 1, "bytes": -1}],
+    ],
+)
+def test_plan_refuses_a_malformed_list_of_unreferenced_files(zarr_lib, tmp_path, entries):
+    source, state = _source(tmp_path)
+    bundle = capture_native_preservation(source, state, tmp_path / "bundle")
+    _write_manifest(bundle, dict(_manifest(bundle), not_preserved=entries))
+    _refusal("bundle-manifest", plan_reconstruction, state, bundle)

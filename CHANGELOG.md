@@ -55,6 +55,10 @@
   reported it, because python-casacore hides the type. Bundles now record the
   types, and restoration writes and verifies them. A schema v2 bundle does not
   hold them, so restoring one logs a warning that names the keywords affected.
+- Files inside an MS that none of its tables reference, such as images CASA
+  leaves there, were dropped by exact-native preservation without notice. They
+  are still not preserved, but the bundle now lists them and a warning names
+  them at capture and at restoration.
 - A restored scalar string cell that differs from the bundle refuses with
   `verify-cell` naming its row, instead of raising `AttributeError`.
 
