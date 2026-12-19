@@ -646,7 +646,7 @@ def test_bundle_layout_manifest_and_payload_types(zarr_lib, tmp_path):
     bundle = capture_native_preservation(source, state, tmp_path / "bundle")
     assert sorted(os.listdir(bundle)) == ["manifest.json", "native.zarr"]
     manifest = _manifest(bundle)
-    assert manifest["schema"] == "msutils-native-preservation/v2"
+    assert manifest["schema"] == "msutils-native-preservation/v3"
     assert manifest["profile"] == "fixed-shape-defined-or-empty/v1"
     assert manifest["hash"] == "msutils-logical-hash/v1"
     assert manifest["payload"]["path"] == "native.zarr"
@@ -713,8 +713,8 @@ def test_plan_refuses_v1_bundles_with_an_actionable_message(zarr_lib, tmp_path):
     manifest["schema"] = "msutils-native-preservation/v1"
     _write_manifest(bundle, manifest)
     refusal = _refusal("bundle-version", plan_reconstruction, state, bundle)
-    assert "capture_native_preservation" in refusal.reason and "v2" in refusal.reason
-    manifest["schema"] = "msutils-native-preservation/v2"
+    assert "capture_native_preservation" in refusal.reason and "v3" in refusal.reason
+    manifest["schema"] = "msutils-native-preservation/v3"
     _write_manifest(bundle, manifest)
     (bundle / "cells").mkdir()
     _refusal("bundle-version", plan_reconstruction, state, bundle)
@@ -2494,3 +2494,218 @@ def test_plan_refuses_mislabelled_record_bundles(zarr_lib, tmp_path):
         _write_manifest(bundle, manifest)
         refusal = _refusal("bundle-column", verify_native_preservation, state, bundle)
         assert (refusal.table, refusal.column) == ("SOURCE", "SOURCE_MODEL")
+
+
+# --------------------------------------------------------------------------
+# Types of scalar keywords
+
+
+def _typed_keyword_source(tmp_path, **kwargs):
+    """An MS whose keywords use every scalar type, at every place a keyword can sit."""
+    source, state = _source(tmp_path, **kwargs)
+    scalars = {
+        "Bool": True,
+        "Short": np.int16(-3),
+        "Int": np.int32(-(2**31)),
+        "uInt": np.uint32(2**32 - 1),
+        "Int64": np.int64(2**40),
+        "Float": np.float32(0.1),
+        "FloatNan": np.float32("nan"),
+        "Double": np.float64(0.1),
+        "Complex": np.complex64(0.1 - 2j),
+        "DComplex": np.complex128(0.1 - 2j),
+    }
+    record = scalars | {
+        "deep": {"none": {}, "deeper": dict(scalars)},
+        "text": "Float 2\n  Column DATA",
+        "strings": ["a", "b"],
+        "matrix": {"shape": [2, 2], "array": ["p", "q", "r", "s"]},
+        "array": np.arange(40, dtype=np.int16).reshape(2, 20),
+    }
+    with table(str(source), readonly=False, ack=False) as tab:
+        tab.putkeyword("MS_VERSION", np.float32(2))
+        tab.putkeyword("CUSTOM", record)
+        tab.putcolkeyword("DATA", "CUSTOM", record)
+        tab.putcolkeyword("UVW", "SCALE", np.float32(0.5))
+    with table(str(source / "ANTENNA"), readonly=False, ack=False) as tab:
+        tab.putkeyword("COUNT", np.int32(7))
+    return source, state
+
+
+def _shown_keywords(path):
+    """casacore's print of a table's keywords, as sorted lines: their order is not preserved."""
+    from casacore.tables import taql
+
+    with table(str(path), ack=False) as tab:
+        text = "\n".join(taql("SHOW TABLE $1 key", tables=[tab]))
+    text = text[text.rindex("Keywords of main table") :].replace(str(path), "<ms>")
+    return sorted(text.splitlines())
+
+
+def test_scalar_keyword_types_are_restored(zarr_lib, arcae, tmp_path):
+    source, state = _typed_keyword_source(tmp_path)
+    shown = {name: _shown_keywords(source / name) for name in ("", "ANTENNA")}
+    native_id = native_logical_id(source)
+    assert "    MS_VERSION: Float 2" in shown[""]
+    bundle = capture_native_preservation(source, state, tmp_path / "bundle")
+    main = _manifest(bundle)["tables"][0]["keyword_types"]
+    assert main["table"]["MS_VERSION"] == "Float"
+    assert main["columns"]["UVW"] == {"SCALE": "Float"}
+    assert main["columns"]["DATA"]["CUSTOM"]["deep"]["deeper"]["uInt"] == "uInt"
+    source.rename(tmp_path / "hidden-source")
+    target = tmp_path / "target.ms"
+    to_msv2(str(state), str(target), fidelity="exact-native-v1", preservation=str(bundle))
+    # casacore's own print of every keyword, types included, is the same.
+    assert {name: _shown_keywords(target / name) for name in shown} == shown
+    assert native_logical_id(target) == native_id
+
+
+def test_scalar_keyword_types_are_outside_the_native_id(zarr_lib, tmp_path):
+    """Covering them would have changed the ID of every MS already identified."""
+    source, state = _source(tmp_path)
+    ids, types = set(), []
+    for index, version in enumerate((np.float32(2), np.float64(2))):
+        with table(str(source), readonly=False, ack=False) as tab:
+            if index:  # casacore keeps the type of a keyword it overwrites
+                tab.removekeyword("MS_VERSION")
+            tab.putkeyword("MS_VERSION", version)
+        bundle = capture_native_preservation(source, state, tmp_path / f"bundle{index}")
+        manifest = _manifest(bundle)
+        ids |= {native_logical_id(source), manifest["native_logical_id"]}
+        types.append(manifest["tables"][0]["keyword_types"]["table"]["MS_VERSION"])
+    assert len(ids) == 1
+    assert types == ["Float", "Double"]
+
+
+def test_schema_v2_bundle_restores_and_names_its_untyped_keywords(
+    zarr_lib, arcae, tmp_path, caplog
+):
+    source, state = _typed_keyword_source(tmp_path)
+    bundle = capture_native_preservation(source, state, tmp_path / "bundle")
+    current = _manifest(bundle)
+    manifest = json.loads(json.dumps(current))
+    manifest["schema"] = "msutils-native-preservation/v2"
+    for item in manifest["tables"]:
+        del item["keyword_types"]
+    _write_manifest(bundle, manifest)
+    assert verify_native_preservation(state, bundle).native_logical_id == native_logical_id(source)
+    assert not caplog.records
+    target = tmp_path / "target.ms"
+    materialize_exact_native(state, target, bundle)
+    (record,) = [item for item in caplog.records if item.name == native.LOGGER.name]
+    message = record.getMessage()
+    for name in ("MAIN/MS_VERSION", "MAIN/CUSTOM", "MAIN/DATA/CUSTOM", "ANTENNA/COUNT"):
+        assert name in message
+    assert "    MS_VERSION: Double 2" in _shown_keywords(target)
+    assert native_logical_id(target) == manifest["native_logical_id"]
+    # Neither schema accepts the other's table records.
+    for schema, tables in (
+        ("msutils-native-preservation/v2", current["tables"]),
+        ("msutils-native-preservation/v3", manifest["tables"]),
+    ):
+        _write_manifest(bundle, dict(current, schema=schema, tables=tables))
+        refusal = _refusal("bundle-table", plan_reconstruction, state, bundle)
+        assert "keyword_types" in refusal.reason
+
+
+@pytest.mark.parametrize(
+    ("damage", "column"),
+    [
+        (lambda types: types["table"].update(MS_VERSION="Int"), None),
+        (lambda types: types["table"].update(MS_VERSION="uChar"), None),
+        (lambda types: types["table"].update(MS_VERSION=["Float"]), None),
+        (lambda types: types["table"].pop("MS_VERSION"), None),
+        (lambda types: types["table"].update(MISSING="Float"), None),
+        (lambda types: types["table"]["CUSTOM"].update(Bool="Bool"), None),
+        (lambda types: types["table"]["CUSTOM"].update(text="Float"), None),
+        (lambda types: types["table"].update(CUSTOM="Float"), None),
+        # 0.1 as Double is not the value any Float reads back as.
+        (lambda types: types["table"]["CUSTOM"].update(Double="Float"), None),
+        (lambda types: types["columns"]["DATA"]["CUSTOM"].update(Int64="Int"), "DATA"),
+        (lambda types: types["columns"].pop("DATA"), "DATA"),
+        (lambda types: types["columns"].update(MISSING={"A": "Float"}), None),
+        (lambda types: types.update(columns=[]), None),
+        (lambda types: types.pop("columns"), None),
+        (lambda types: types.update(extra={}), None),
+    ],
+)
+def test_plan_refuses_keyword_types_that_do_not_fit(zarr_lib, tmp_path, damage, column):
+    source, state = _typed_keyword_source(tmp_path)
+    bundle = capture_native_preservation(source, state, tmp_path / "bundle")
+    manifest = _manifest(bundle)
+    damage(manifest["tables"][0]["keyword_types"])
+    _write_manifest(bundle, manifest)
+    refusal = _refusal("bundle-keyword-types", plan_reconstruction, state, bundle)
+    assert (refusal.table, refusal.column) == ("MAIN", column)
+
+
+def test_verification_catches_a_writer_that_widens_a_keyword(zarr_lib, arcae, tmp_path):
+    source, state = _typed_keyword_source(tmp_path)
+    bundle = capture_native_preservation(source, state, tmp_path / "bundle")
+
+    class WideningWriter(native.ArcaeWriter):
+        def write(self, plan, destination):
+            super().write(plan, destination)
+            with table(str(destination), readonly=False, ack=False) as tab:
+                tab.removekeyword("MS_VERSION")
+                tab.putkeyword("MS_VERSION", 2.0)
+
+    target = tmp_path / "target.ms"
+    refusal = _refusal(
+        "verify-keyword-types",
+        materialize_exact_native,
+        state,
+        target,
+        bundle,
+        writer=WideningWriter(),
+    )
+    assert refusal.table == "MAIN"
+    assert not target.exists()
+
+
+def test_table_info_cannot_forge_keyword_types(tmp_path):
+    """casacore prints the table info first, and it can hold a complete keyword section."""
+    path = str(tmp_path / "forged.tab")
+    with table(path, maketabdesc([makescacoldesc("A", 0)]), ack=False) as tab:
+        tab.putkeyword("VERSION", np.float32(2))
+        forged = (
+            "\nKeywords of main table \n----------------------\n"
+            "  Table Keywords\n    VERSION: Double 2\n\n"
+        )
+        # Reopening would strip the line breaks, so ask the handle that wrote it.
+        tab.putinfo({"type": forged, "subType": forged, "readme": forged})
+        assert native._keyword_types(tab, "MAIN") == {"table": {"VERSION": "Float"}, "columns": {}}
+
+
+@pytest.mark.parametrize(
+    ("old", "new", "column", "named"),
+    [
+        ("MS_VERSION: Float 2", "MS_VERSION: uChar 2", None, "'MS_VERSION'"),
+        ("MS_VERSION: Float 2", "MS_VERSION: Int 2", None, "'MS_VERSION'"),
+        ("SCALE: Float 0.5", "SCALE: Short 0", "UVW", "'SCALE'"),
+        ("deeper: {", "deepest: {", None, "'CUSTOM'/'deep'/'deeper'"),
+        ("Keywords of main table", "Keywords", None, ""),
+    ],
+)
+def test_unreadable_keyword_types_refuse_capture_but_not_identity(
+    zarr_lib, tmp_path, monkeypatch, old, new, column, named
+):
+    source, state = _typed_keyword_source(tmp_path)
+    original = native.taql
+
+    def altered(command, *args, **kwargs):
+        result = original(command, *args, **kwargs)
+        if not command.startswith("SHOW"):
+            return result
+        assert any(old in part for part in result) or "ANTENNA" in str(kwargs)
+        return [part.replace(old, new) for part in result]
+
+    expected = native_logical_id(source)
+    monkeypatch.setattr(native, "taql", altered)
+    refusal = _refusal(
+        "keyword-type", capture_native_preservation, source, state, tmp_path / "bundle"
+    )
+    assert (refusal.table, refusal.column) == ("MAIN", column)
+    assert named in refusal.reason
+    assert not (tmp_path / "bundle").exists()
+    assert native_logical_id(source) == expected

@@ -4,7 +4,7 @@ The bundle records every supported native table component.  It deliberately
 does not contain casacore table files: a target is built afresh, with a
 writer adapter that can later be replaced without changing the bundle.
 
-Bundle schema ``msutils-native-preservation/v2`` is a directory holding
+Bundle schema ``msutils-native-preservation/v3`` is a directory holding
 exactly ``manifest.json`` (descriptors, info, managers, keywords, references,
 definedness, digests) and ``native.zarr``, a Zarr v3 hierarchy with one group
 per table and one array per defined column. Both the payload and the
@@ -29,6 +29,10 @@ typed text of each row's record. python-casacore's ``getcell`` drops the
 width of a record's numeric scalars, so they are read from casacore's own
 printed form (``table.toascii``, through a private temporary file). Anything
 that form does not settle is refused, never guessed.
+
+The types of numeric scalar keywords are lost the same way and recovered the
+same way, from ``SHOW TABLE``. The bundle records them beside the keywords. No
+logical ID covers them, so every existing native ID stands.
 """
 
 from __future__ import annotations
@@ -39,6 +43,7 @@ import ctypes
 import errno
 import hashlib
 import json
+import logging
 import math
 import os
 import re
@@ -75,7 +80,9 @@ from .logical import (
     _tree_digests,
 )
 
-SCHEMA = "msutils-native-preservation/v2"
+LOGGER = logging.getLogger(__name__)
+
+SCHEMA = "msutils-native-preservation/v3"
 PROFILE = "fixed-shape-defined-or-empty/v1"
 NATIVE_MODEL = "msutils-native-model/v1"
 PROFILE_V2 = "fixed-shape-defined-or-empty/v2"
@@ -83,6 +90,8 @@ NATIVE_MODEL_V2 = "msutils-native-model/v2"
 PROFILE_V3 = "fixed-shape-defined-or-empty/v3"
 NATIVE_MODEL_V3 = "msutils-native-model/v3"
 _SCHEMA_V1 = "msutils-native-preservation/v1"
+#: Still read. It lacks ``keyword_types``.
+_SCHEMA_V2 = "msutils-native-preservation/v2"
 _PAYLOAD = "native.zarr"
 _MANAGER_TYPES = {"StandardStMan", "IncrementalStMan", "TiledColumnStMan", "TiledShapeStMan"}
 _IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
@@ -119,6 +128,7 @@ _TABLE_KEYS = {
     "references",
     "columns",
     "components",
+    "keyword_types",
 }
 
 #: casacore ``valueType`` -> logical tag and Zarr ``data_type`` of the payload.
@@ -162,6 +172,7 @@ _RECORD_SCALAR = re.compile(rb"(\w+) ([^\n]*)\n")
 _RECORD_ARRAY = re.compile(
     rb"(\w+) array with shape \[([^]\n]*)\](?:, first values:)?\n( *)\[[^\n]*\]\n"
 )
+_REST_OF_LINE = re.compile(rb"[^\n]*\n")
 #: Ceiling on one record's canonical text.
 _MAX_RECORD_BYTES = 64 * 1024 * 1024
 _MAX_RECORD_DEPTH = 32
@@ -539,7 +550,7 @@ def _references(keywords: dict[str, Any], owner: Path, source: Path, table_id: s
     ordinary, references = {}, {}
     for name, value in keywords.items():
         _require_identifier(name, "keyword/reference", table_id=table_id)
-        if isinstance(value, str) and value.startswith("Table: "):
+        if _is_reference(value):
             raw = Path(value[7:])
             target = (raw if raw.is_absolute() else owner / raw).resolve(strict=True)
             try:
@@ -1016,6 +1027,21 @@ class _RecordText:
         return match.groups()
 
 
+def _narrow(item: int | float | complex, kind: str) -> np.generic | None:
+    """``item`` as casacore's ``kind``, or ``None`` if ``kind`` does not read back as ``item``."""
+    dtype = _RECORD_TYPES.get(kind)
+    if dtype is None:
+        return None
+    with np.errstate(all="ignore"):
+        value = np.asarray(item).astype(dtype)[()]
+    # ``item()`` widens exactly as python-casacore does on read.
+    same = (
+        type(value.item()) is type(item)
+        and np.asarray(value.item()).tobytes() == np.asarray(item).tobytes()
+    )
+    return value if same else None
+
+
 def _typed_record(
     record: dict[str, Any], text: _RecordText, indent: bytes = b"  ", path: tuple[str, ...] = ()
 ) -> dict[str, Any]:
@@ -1049,21 +1075,14 @@ def _typed_record(
             typed[name] = item
         else:
             kind, printed = text.match(_RECORD_SCALAR, field)
-            dtype = _RECORD_TYPES.get(kind.decode())
-            if dtype is None:
+            if kind.decode() not in _RECORD_TYPES:
                 raise NativePreservationRefusal(
                     "record-type",
                     f"python-casacore cannot write a {kind.decode()} scalar back",
                     field=field,
                 )
-            with np.errstate(all="ignore"):
-                value = np.asarray(item).astype(dtype)[()]
-            # ``item()`` widens exactly as getcell does, so it must give ``item`` back.
-            same = (
-                type(value.item()) is type(item)
-                and np.asarray(value.item()).tobytes() == np.asarray(item).tobytes()
-            )
-            if not same or (isinstance(item, int) and printed != str(int(item)).encode()):
+            value = _narrow(item, kind.decode())
+            if value is None or (isinstance(item, int) and printed != str(int(item)).encode()):
                 raise text.refusal(field)
             typed[name] = item if isinstance(item, bool) else value
     return typed
@@ -1184,6 +1203,173 @@ def _record_difference(actual: Any, expected: Any, path: tuple[str, ...] = ()) -
     return path
 
 
+# --------------------------------------------------------------------------
+# Types of scalar keywords
+
+_KEYWORDS_HEADING = b"Keywords of main table \n----------------------\n"
+_SCALAR_NAMES = {dtype: kind for kind, dtype in _RECORD_TYPES.items()}
+
+
+def _is_reference(value: Any) -> bool:
+    return isinstance(value, str) and value.startswith("Table: ")
+
+
+def _scalar_types(typed: dict[str, Any]) -> dict[str, Any]:
+    """casacore type of every numeric scalar in a typed record, nested as the record is."""
+    types: dict[str, Any] = {}
+    for name, item in typed.items():
+        if isinstance(item, np.generic):
+            types[name] = _SCALAR_NAMES[item.dtype.name]
+        elif isinstance(item, dict) and (nested := _scalar_types(item)):
+            types[name] = nested
+    return types
+
+
+def _with_types(record: dict[str, Any], types: Any) -> dict[str, Any]:
+    """``record`` with each numeric scalar as the type ``types`` gives; the two must agree."""
+    if not isinstance(types, dict) or set(types) - set(record):
+        raise ValueError("types do not match the keywords")
+    typed = {}
+    for name, item in record.items():
+        kind = types.get(name)
+        if type(item) in (int, float, complex):
+            value = _narrow(item, kind) if isinstance(kind, str) else None
+            if value is None:
+                raise ValueError(f"{name!r} cannot be {kind!r}")
+            typed[name] = value
+        elif isinstance(item, dict) and not _is_string_array(item):
+            typed[name] = _with_types(item, types.get(name, {}))
+        elif name in types:
+            raise ValueError(f"{name!r} is not a numeric scalar")
+        else:
+            typed[name] = item
+    return typed
+
+
+def _has_numbers(record: dict[str, Any]) -> bool:
+    return any(
+        _has_numbers(item) if isinstance(item, dict) else type(item) in (int, float, complex)
+        for item in record.values()
+        if not _is_string_array(item)
+    )
+
+
+def _keyword_types(tab: Any, table_id: str) -> dict[str, Any]:
+    """casacore types of the numeric scalar keywords of a table and its columns.
+
+    python-casacore reads them as ``int``, ``float`` or ``complex``, whose
+    default on writing is the widest type. ``SHOW TABLE`` prints the stored
+    one. References are not keywords here.
+    """
+    keywords = tab.getkeywords()
+    columns = {name: tab.getcolkeywords(name) for name in tab.colnames()}
+    columns = {name: record for name, record in columns.items() if record}
+    if not _has_numbers(keywords) and not any(map(_has_numbers, columns.values())):
+        return {"table": {}, "columns": {}}
+
+    def parse(text: _RecordText) -> dict[str, Any]:
+        types: dict[str, Any] = {"table": {}, "columns": {}}
+        if keywords:
+            text.literal(b"  Table Keywords\n", ())
+        ordinary = {}
+        for name, value in keywords.items():
+            if _is_reference(value):
+                text.literal(f"    {name}: Table ".encode(), (name,))
+                text.match(_REST_OF_LINE, (name,))
+            else:
+                ordinary |= _typed_record({name: value}, text, b"    ")
+        types["table"] = _scalar_types(ordinary)
+        if keywords:
+            text.literal(b"\n", ())
+        for column, record in columns.items():
+            text.literal(f"  Column {column}\n".encode(), (column,))
+            try:
+                found = _scalar_types(_typed_record(record, text, b"    "))
+            except NativePreservationRefusal as exc:
+                raise NativePreservationRefusal(
+                    exc.code, exc.reason, column=column, field=exc.field
+                ) from exc
+            if found:
+                types["columns"][column] = found
+            text.literal(b"\n", (column,))
+        if text.position != len(text.data):
+            raise text.refusal(())
+        return types
+
+    shown = "\n".join(taql("SHOW TABLE $1 key", tables=[tab])).encode()
+    # The table's own type and readme are printed first and may hold anything,
+    # so a heading counts only if all that follows it is exactly the keywords.
+    parsed, refusals = [], []
+    start = shown.find(_KEYWORDS_HEADING)
+    while start >= 0:
+        text = _RecordText(shown)
+        text.position = start + len(_KEYWORDS_HEADING)
+        try:
+            parsed.append(parse(text))
+        except NativePreservationRefusal as exc:
+            refusals.append((text.position, exc))
+        start = shown.find(_KEYWORDS_HEADING, start + 1)
+    if len(parsed) == 1:
+        return parsed[0]
+    exc = max(refusals, key=lambda item: item[0])[1] if refusals else None
+    where = f" at {'/'.join(map(repr, exc.field))}" if exc is not None and exc.field else ""
+    raise NativePreservationRefusal(
+        "keyword-type",
+        "the types of the numeric scalar keywords cannot be read or restored"
+        + (f"{where}: {exc.reason}" if exc is not None else ""),
+        table=table_id,
+        column=exc.column if exc is not None else None,
+    ) from exc
+
+
+def _typed_keywords(
+    item: dict[str, Any], desc: dict[str, Any]
+) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
+    """Table keywords and each column's keywords, with the types the bundle records.
+
+    A schema v2 bundle records none, and its scalars are returned as read.
+    """
+    table_keywords = {name: _decode(value) for name, value in item["keywords"].items()}
+    columns = {
+        col["name"]: keywords
+        for col in item["columns"]
+        if (keywords := desc[col["name"]].get("keywords"))
+    }
+    if "keyword_types" not in item:
+        return table_keywords, columns
+    column = None
+    try:
+        types = item["keyword_types"]
+        if not isinstance(types, dict) or set(types) != {"table", "columns"}:
+            raise ValueError("invalid fields")
+        table_keywords = _with_types(table_keywords, types["table"])
+        if not isinstance(types["columns"], dict) or set(types["columns"]) - set(columns):
+            raise ValueError("types do not match the columns")
+        for column, keywords in columns.items():
+            columns[column] = _with_types(keywords, types["columns"].get(column, {}))
+    except (TypeError, ValueError, AttributeError) as exc:
+        raise NativePreservationRefusal(
+            "bundle-keyword-types", str(exc), table=item["id"], column=column
+        ) from exc
+    return table_keywords, columns
+
+
+def _untyped_keywords(item: dict[str, Any]) -> list[str]:
+    """Numeric scalar keywords whose type the bundle does not record (schema v2)."""
+    if "keyword_types" in item:
+        return []
+    keywords, columns = _typed_keywords(item, _decode(item["descriptor"]))
+    return [
+        "/".join((*where, name))
+        for where, record in [
+            ((item["id"],), keywords),
+            *(((item["id"], column), record) for column, record in columns.items()),
+        ]
+        for name, value in record.items()
+        if _has_numbers({name: value})
+    ]
+
+
 SemanticFilters = Literal["packbits", "delta", "packbits-delta"]
 
 
@@ -1266,6 +1452,8 @@ def _capture_table(
         components.extend(f"table/{table_id}/reference/{name}" for name in meta["references"])
         components.extend(f"table/{table_id}/column/{name}" for name in names)
         if sink is not None:
+            # The native ID does not cover these, so identity alone skips them.
+            meta["keyword_types"] = _keyword_types(tab, table_id)
             sink.table(table_id)
         defined = _definedness(tab, types)
         columns = []
@@ -1621,10 +1809,11 @@ def _v1_refusal() -> NativePreservationRefusal:
 def _check_manifest_header(manifest: dict[str, Any], root: Path) -> None:
     if manifest.get("schema") == _SCHEMA_V1 or os.path.lexists(root / "cells"):
         raise _v1_refusal()
-    for key, wanted in (("schema", SCHEMA), ("hash", LOGICAL_HASH)):
-        if manifest.get(key) != wanted:
+    for key, wanted in (("schema", (SCHEMA, _SCHEMA_V2)), ("hash", (LOGICAL_HASH,))):
+        if manifest.get(key) not in wanted:
             raise NativePreservationRefusal(
-                "bundle-version", f"unsupported {key} {manifest.get(key)!r}; expected {wanted!r}"
+                "bundle-version",
+                f"unsupported {key} {manifest.get(key)!r}; expected {' or '.join(wanted)}",
             )
     if (manifest.get("profile"), manifest.get("native_model")) not in (
         (PROFILE, NATIVE_MODEL),
@@ -1767,12 +1956,13 @@ def _plan_reconstruction(msv4: str | os.PathLike, bundle: str | os.PathLike) -> 
     ):
         raise NativePreservationRefusal("bundle-tables", "invalid table ids")
     expected = []
+    table_keys = _TABLE_KEYS if manifest["schema"] == SCHEMA else _TABLE_KEYS - {"keyword_types"}
     for item in tables:
         table_id = item["id"]
-        if set(item) != _TABLE_KEYS:
+        if set(item) != table_keys:
             raise NativePreservationRefusal(
                 "bundle-table",
-                f"table record keys differ: {sorted(set(item) ^ _TABLE_KEYS)}",
+                f"table record keys differ: {sorted(set(item) ^ table_keys)}",
                 table=table_id,
             )
         if (
@@ -1870,6 +2060,7 @@ def _plan_reconstruction(msv4: str | os.PathLike, bundle: str | os.PathLike) -> 
                 table=item["id"],
             )
         _check_columns(item, desc, manifest["profile"])
+        _typed_keywords(item, desc)
     if _version_for_tables(tables) != (manifest["profile"], manifest["native_model"]):
         raise NativePreservationRefusal("bundle-version", "profile does not match native content")
     # The MSv4 tree is the caller's input and the likeliest thing to have
@@ -2087,6 +2278,8 @@ class ArcaeWriter:
             table_id = item["id"]
             path = destination if table_id == "MAIN" else destination / table_id
             desc, temporary = _creation_descriptor(item)
+            for name, keywords in _typed_keywords(item, desc)[1].items():
+                desc[name]["keywords"] = keywords
             managers = _decode(item["managers"])
             with table(
                 str(path),
@@ -2114,8 +2307,9 @@ class ArcaeWriter:
                     if isinstance(readme, str) and readme.endswith("\n"):
                         write_info["readme"] = readme[:-1]
                     tab.putinfo(write_info)
-                for name, encoded in item["keywords"].items():
-                    tab.putkeyword(name, _decode(encoded))
+                keywords, _ = _typed_keywords(item, _decode(item["descriptor"]))
+                for name, value in keywords.items():
+                    tab.putkeyword(name, value)
                 for name, target in item["references"].items():
                     tab.putkeyword(name, f"Table: {destination / target}")
             columns = [col for col in item["columns"] if col["defined"]]
@@ -2270,6 +2464,13 @@ def _verify_target(plan: ReconstructionPlan, destination: Path) -> None:
                     raise NativePreservationRefusal(
                         "verify-keywords", "keywords or references differ", table=table_id
                     )
+                if (
+                    "keyword_types" in item
+                    and _keyword_types(tab, table_id) != (item["keyword_types"])
+                ):
+                    raise NativePreservationRefusal(
+                        "verify-keyword-types", "types of scalar keywords differ", table=table_id
+                    )
                 # Rebuilt from the target itself (its descriptor, ISDEFINED and
                 # the digests below) with capture's own metadata extraction,
                 # as a final guard against the structural checks above and
@@ -2349,6 +2550,15 @@ def materialize_exact_native(
         raise NativePreservationRefusal(
             "native-id-mismatch",
             f"bundle restores {plan.native_logical_id}, expected {expected_native_logical_id}",
+        )
+    untyped = [name for item in plan.tables for name in _untyped_keywords(item)]
+    if untyped:
+        LOGGER.warning(
+            "%s does not record the types of scalar keywords, so these are restored with "
+            "casacore's widest type, such as Double for Float: %s. Recapture the bundle from its "
+            "source MS to keep them.",
+            preservation,
+            ", ".join(untyped),
         )
     writer = ArcaeWriter() if writer is None else writer
     destination.parent.mkdir(parents=True, exist_ok=True)

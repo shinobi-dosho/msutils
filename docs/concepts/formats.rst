@@ -133,7 +133,7 @@ MSv2 still exists, then keep it with the exported Zarr state::
     assert native_logical_id("restored.ms") == ids.native_logical_id
 
 This opt-in path uses ``msutils[exact-native]`` (arcae 0.5.9). Its versioned
-bundle (schema ``msutils-native-preservation/v2``) contains typed descriptors,
+bundle (schema ``msutils-native-preservation/v3``) contains typed descriptors,
 managers, keywords, subtable relationships and row counts in a manifest, and
 the fixed-shape native cells as a Zarr v3 payload in their exact casacore
 types. Native cells are preserved in full, so the
@@ -156,25 +156,25 @@ using this mode on a large MS.
 
 The exact mode accepts fixed-shape columns whose cells are all defined or all
 undefined, including uniformly defined zero-length cells. It preserves the
-native dtype of typed empty keyword arrays. A bare empty keyword list is
-accepted only when native TaQL confirms a string array; ambiguous numeric
-lists refuse. Record columns such as ``SOURCE.SOURCE_MODEL`` are accepted, with
-their nested field names and order, scalar types, array dtypes and shapes, and
-exact values. casacore reports every record cell as defined and reads an
-unwritten one as the empty record ``{}``, so the two are preserved alike. A
-``uChar`` inside a record, or a record with fields named both ``shape`` and
-``array``, refuses, because python-casacore cannot write it back unchanged.
-Mixed definedness, ragged cells, external table references and managers outside
-Standard, Incremental, TiledColumn and TiledShape refuse with a structured
-``NativePreservationRefusal`` identifying the table, column and row, and the
-field path inside a record, where possible. The baseline experiment's
-mixed-definedness ``CUSTOM_VARIABLE`` still refuses. References must belong to
-the subtables named by the MAIN table. Table, column and keyword names must be
-identifiers (letters, digits and underscores, starting with a letter or
-underscore). Typed metadata arrays are limited to 64 MiB and eight dimensions.
-One record cell holds about 48 MiB of array data at most; see
-:doc:`reconstruction`. This profile does not discover nested referenced tables.
-A future native-cell adapter can widen that boundary.
+native dtype of typed empty keyword arrays and the type of scalar keywords. A
+bare empty keyword list is accepted only when native TaQL confirms a string
+array; ambiguous numeric lists refuse. Record columns such as
+``SOURCE.SOURCE_MODEL`` are accepted, with their nested field names and order,
+scalar types, array dtypes and shapes, and exact values. casacore reports every
+record cell as defined and reads an unwritten one as the empty record ``{}``,
+so the two are preserved alike. A ``uChar`` inside a record, or a record with
+fields named both ``shape`` and ``array``, refuses, because python-casacore
+cannot write it back unchanged. Mixed definedness, ragged cells, external table
+references and managers outside Standard, Incremental, TiledColumn and
+TiledShape refuse with a structured ``NativePreservationRefusal`` identifying
+the table, column and row, and the field path inside a record, where possible.
+The baseline experiment's mixed-definedness ``CUSTOM_VARIABLE`` still refuses.
+References must belong to the subtables named by the MAIN table. Table, column
+and keyword names must be identifiers (letters, digits and underscores,
+starting with a letter or underscore). Typed metadata arrays are limited to 64
+MiB and eight dimensions. One record cell holds about 48 MiB of array data at
+most; see :doc:`reconstruction`. This profile does not discover nested
+referenced tables. A future native-cell adapter can widen that boundary.
 
 Reconstruction writes to a private sibling, reopens every table with
 python-casacore, checks native descriptors, keywords, managers, definedness

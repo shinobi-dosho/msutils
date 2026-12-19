@@ -8,7 +8,7 @@ result so the output can be inspected with the same code as the input.
 The mapped writer fills an MSv2 from the MSv4 arrays and derives MSv2 row
 weights; it needs ``msutils[materialize]``. The opt-in
 exact-native writer restores a data-only native preservation bundle (schema
-``msutils-native-preservation/v2``: a manifest plus a Zarr v3 payload) that
+``msutils-native-preservation/v3``: a manifest plus a Zarr v3 payload) that
 is bound to the MSv4 tree by its :func:`~msutils.logical_id`, so a lossless
 rechunk or recompression of either tree keeps the pair valid. It does not
 consume MSv4 array values. Writing MSv4 needs ``msutils[convert]``.
@@ -89,8 +89,10 @@ def to_msv2(
             bundle recorded (any lossless re-layout of either tree is
             accepted) but does not consume its array values. The fidelity
             name describes the guarantee, which is unchanged; the bundle
-            format is ``msutils-native-preservation/v2``, and bundles written
-            before that are refused with ``bundle-version``.
+            format is ``msutils-native-preservation/v3``. A v2 bundle, from
+            msutils 3.2.0 or earlier, is accepted, but does not record the
+            types of scalar keywords: they are restored with casacore's
+            widest type, and a warning names them.
         preservation: Bundle from :func:`capture_native_preservation`.
         expected_native_logical_id: Exact mode only. A native logical ID the
             caller holds independently of the bundle (for example from its

@@ -106,6 +106,11 @@ demonstrate it.
        list refuses. Arcae's JSON descriptors cannot carry an empty array:
        ``ms_descriptor`` omits it and table creation refuses one, so
        python-casacore writes these keywords.
+   * - Scalar keyword types
+     - supported in bundle schema v3
+     - Numeric scalar keywords of tables and columns, also inside records, keep
+       their casacore type, such as ``Float`` for ``MS_VERSION``. See `Types of
+       scalar keywords`_.
    * - Record-valued columns
      - supported in exact-native profile v3
      - Scalar record columns such as ``SOURCE.SOURCE_MODEL`` keep their nested
@@ -245,6 +250,31 @@ When the record as a whole is at fault, no field is named and ``field`` is
 ``()``. That includes a record whose text is too large, even if a single array
 makes it so; only an array that is above 64 MiB by itself is refused by name.
 
+Types of scalar keywords
+~~~~~~~~~~~~~~~~~~~~~~~~
+
+python-casacore reads a keyword that holds one number as ``int``, ``float`` or
+``complex``, and writes those as ``Int64``, ``Double`` and ``DComplex``. msutils
+3.2.0 and earlier restored keywords that way, so ``MS_VERSION``, normally a
+``Float``, came back as ``Double``.
+
+Capture now takes the stored type of each from casacore's ``SHOW TABLE``, checks
+it against the value, and records it in the table's ``keyword_types``. Restoring
+writes that type, and verification reads it back (``verify-keyword-types``). A
+type that cannot be read or written back, such as ``uChar``, refuses capture
+with ``keyword-type``. Planning refuses recorded types that do not fit the
+keyword values (``bundle-keyword-types``).
+
+**No logical ID covers these types.** Two Measurement Sets that differ only in
+the type of a scalar keyword have the same native logical ID. Covering them
+would have changed the ID of practically every Measurement Set. For the same
+reason, an ID held independently does not detect a bundle whose recorded types
+were edited to others that fit the values.
+
+A schema-v2 bundle has no such record. It still restores, with the widest type
+as before, and a logged warning names the keywords affected. Recapture it from
+the source MS to keep their types.
+
 Binding by logical identity
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
@@ -303,7 +333,8 @@ no hypercolumn definitions are discarded or excluded from hashing.
 Because the bindings are logical, **either tree may be rechunked,
 recompressed, resharded or re-encoded losslessly** (any layout the reading
 policy admits) and the pair stays valid. Changing one value, attribute,
-keyword or structural detail changes an ID and refuses.
+keyword or structural detail changes an ID and refuses, except the type of a
+scalar keyword (see above).
 
 Planning and restoring recompute everything, in this order:
 
@@ -336,7 +367,8 @@ New and renamed refusal codes: ``bundle-version``, ``bundle-extra-entry``,
 of the reading policy, prefixed ``msv4:`` or ``payload:`` in the reason.
 ``zarr-changed`` now means the MSv4 tree's *logical* content changed.
 Record columns add ``record-read``, ``record-type``, ``record-value``,
-``record-size`` and ``payload-record``.
+``record-size`` and ``payload-record``. Scalar keyword types add
+``keyword-type``, ``bundle-keyword-types`` and ``verify-keyword-types``.
 
 Cost
 ~~~~
@@ -385,16 +417,20 @@ expand into a very large amount of memory. The ceilings on elements per
 chunk and on chunk file size do not bound the decoded size of the strings
 themselves. See :doc:`logical_identity`.
 
-Version 1 bundles
-~~~~~~~~~~~~~~~~~
+Bundle versions
+~~~~~~~~~~~~~~~
+
+Capture writes schema ``msutils-native-preservation/v3``. Schema v2, written by
+msutils 3.1.0 and 3.2.0, lacks the types of scalar keywords and is still read.
+Those releases refuse a v3 bundle with ``bundle-version``.
 
 Bundles written by pre-release ``main`` (schema
 ``msutils-native-preservation/v1``: per-block ``.npy`` files bound by a byte
 ledger of the Zarr files) are refused with ``bundle-version``; recapture them
 from the source MS. Schema v1 was never part of a release. The public
-fidelity name remains ``exact-native-v1``. Schema-v2 manifests record the v1,
-v2 or v3 profile/model pair described above. msutils 3.2.0 and earlier refuse a
-v3 bundle with ``bundle-version``.
+fidelity name remains ``exact-native-v1``. The bundle schema is versioned
+separately from the profile/model pair described above, and the two numbers are
+unrelated.
 
 Both trees must be Zarr v3. :func:`~msutils.to_msv4` (xradio 1.2) and
 xarray-ms exports write Zarr v3 on the supported stack; a Zarr v2 MSv4 tree is

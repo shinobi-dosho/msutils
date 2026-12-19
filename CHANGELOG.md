@@ -20,10 +20,13 @@
 
 - The `exact-native` and `reconstruction` extras now pin arcae 0.5.9 instead
   of 0.5.4, and exact-native restoration refuses any other version. Existing
-  preservation bundles stay valid: bundle versions, profiles, fidelity and
-  logical IDs are unchanged. arcae 0.5.8 or later is also what xarray-ms has
-  required since 0.5.13, so the extras can be installed alongside its
-  correction for baselines stored as `ANTENNA1 > ANTENNA2` (0.5.14).
+  preservation bundles stay valid, and their logical IDs are unchanged.
+  arcae 0.5.8 or later is also what xarray-ms has required since 0.5.13, so
+  the extras can be installed alongside its correction for baselines stored
+  as `ANTENNA1 > ANTENNA2` (0.5.14).
+- New preservation bundles use schema `msutils-native-preservation/v3`, which
+  msutils 3.2.0 and earlier refuse. Schema v2 bundles are still read. Native
+  logical IDs are unchanged.
 - `to_msv2()` in its default `mapped` mode, and `msutils materialize`, use a
   new writer built on arcae. They now need the new `materialize` extra instead
   of `msv4`. Bulk columns are tiled, and every value is read back with
@@ -47,6 +50,11 @@
 - `to_msv2()` merged all observations and processors into ID 0, set feed
   receptor angles to zero, dropped the sign of descending channel widths and
   lost uneven ones, and labelled GEO frequencies TOPO.
+- Exact-native restoration widened numeric scalar keywords: `MS_VERSION` came
+  back as `Double` instead of `Float`, and `Int` keywords as `Int64`. Nothing
+  reported it, because python-casacore hides the type. Bundles now record the
+  types, and restoration writes and verifies them. A schema v2 bundle does not
+  hold them, so restoring one logs a warning that names the keywords affected.
 - A restored scalar string cell that differs from the bundle refuses with
   `verify-cell` naming its row, instead of raising `AttributeError`.
 
