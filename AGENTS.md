@@ -12,8 +12,11 @@ Read first:
 - [`docs/concepts/`](docs/concepts/): `performance.rst` (TaQL aggregation,
   cost levels), `formats.rst` (MSv2/MSv4, engines, conversion),
   `reconstruction.rst`, and `logical_identity.rst` (the normative hash spec).
-- [Organisation conventions](https://github.com/shinobi-dosho/.github/blob/main/AGENTS.md).
-  This file wins where they disagree.
+
+Read the [organisation-wide agent conventions](https://github.com/shinobi-dosho/.github/blob/main/AGENTS.md)
+before starting work. It covers worktree isolation, cross-repository references,
+context management, verification and attribution. Explicit repository-specific rules here take
+precedence.
 
 ## Core rules
 
@@ -56,32 +59,8 @@ Read first:
 - Never write in place: take an output path and refuse an existing one.
 - Results are dataclasses with `to_dict()`/`save()`, not log lines.
 
-## Repo layout
+## Finding code and tests
 
-```
-src/msutils/
-  info/            msinfo and the MSInfo model (_model, _msv2, _msv4, _render)
-  _ms.py           column ops: addcol, delcol, renamecol, copycol, sumcols, addnoise
-  subset.py        subset() and average()
-  flags.py         flag version backup/restore
-  flagstats.py     TaQL flag statistics (+ _flagrender.py, _flagplot.py)
-  diagnostics.py   du(), check(), taql()
-  convert.py       MSv4 conversion (+ _msv4plan.py, _msv4convert.py, _native_preservation.py)
-  logical.py       msutils-logical-hash/v1
-  _tables.py       open_table / query / closing_table
-  _compat.py       the deprecated summary()
-  cli.py           `msutils` console script
-  gains/           gainutils: _model, _casa, _quartical, _io, _params, _stats,
-                   fluxscale, normalise, smooth; cli.py is `gainutils`
-tests/             msfactory.py and gainfactory.py build fixtures;
-                   test_regressions.py holds the 2.x audit bugs
-```
-
-## Conventions
-
-- **Attribution.** Commits end with `Assisted-by: <LLM> <MODEL>` (e.g.
-  `Assisted-by: Claude Opus 5`), replacing any default `Co-authored-by:`
-  trailer for the assistant. PR descriptions carry no trailer, badge or
-  "Generated with" line.
-- **Review against the tree.** Verify a claim that something "doesn't exist"
-  or "is unused" against the repo, not just the diff.
+Read the relevant modules under `src/msutils/`. Fixtures live in
+`tests/msfactory.py` and `tests/gainfactory.py`; regression coverage lives in
+`tests/test_regressions.py`.
